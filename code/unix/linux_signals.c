@@ -34,7 +34,9 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "../renderer/tr_local.h"
 #endif
 
-static qboolean signalcaught = qfalse;
+// non-static: the record system skips its lock taking shutdown path when it
+// is called from this crash handler (see rs_main.c RS_Shutdown)
+qboolean signalcaught = qfalse;
 
 extern void NORETURN Sys_Exit( int code );
 

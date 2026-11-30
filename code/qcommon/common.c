@@ -37,6 +37,9 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "../client/keys.h"
 
+// process exit hook, no-op unless the dedicated record system is built in
+#include "../recordsystem/rs_process.h"
+
 const int demo_protocols[] = { 66, 67, OLD_PROTOCOL_VERSION, NEW_PROTOCOL_VERSION, 0 };
 
 #define USE_MULTI_SEGMENT // allocate additional zone segments on demand
@@ -4459,6 +4462,9 @@ Com_Shutdown
 =================
 */
 static void Com_Shutdown( void ) {
+	// join record system workers and close the database on the way out
+	RS_ProcessShutdown();
+
 	if ( logfile != FS_INVALID_HANDLE ) {
 		FS_FCloseFile( logfile );
 		logfile = FS_INVALID_HANDLE;

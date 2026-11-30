@@ -43,6 +43,18 @@ USE_OGG_VORBIS    = 1
 USE_SYSTEM_OGG    = 0
 USE_SYSTEM_VORBIS = 0
 
+# built into the dedicated server only, requires libcurl (the http data backend)
+USE_RECORDSYSTEM ?= 0
+
+# RS_STATIC=1 links libcurl, its TLS library and zlib statically, so the record
+# system server has no libcurl runtime dependency.  RS_CURL_PREFIX (include/ and
+# lib/) is the libcurl prefix of scripts/build-curl-static.sh.  The record system
+# server always builds in its own object directory and carries its own name, so
+# a plain server and an rs server can be built and installed side by side
+# without a make clean.
+RS_STATIC ?= 0
+RS_CURL_PREFIX ?=
+
 USE_VULKAN       = 1
 USE_OPENGL       = 1
 USE_OPENGL2      = 0
@@ -209,11 +221,12 @@ endif
 
 #############################################################################
 
-BD=$(BUILD_DIR)/debug-$(PLATFORM)-$(ARCH)
-BR=$(BUILD_DIR)/release-$(PLATFORM)-$(ARCH)
+BD=$(BUILD_DIR)/debug-$(PLATFORM)-$(ARCH)$(RS_BUILD_SUFFIX)
+BR=$(BUILD_DIR)/release-$(PLATFORM)-$(ARCH)$(RS_BUILD_SUFFIX)
 ADIR=$(MOUNT_DIR)/asm
 CDIR=$(MOUNT_DIR)/client
 SDIR=$(MOUNT_DIR)/server
+RSDIR=$(MOUNT_DIR)/recordsystem
 RCDIR=$(MOUNT_DIR)/renderercommon
 R1DIR=$(MOUNT_DIR)/renderer
 R2DIR=$(MOUNT_DIR)/renderer2
@@ -251,6 +264,76 @@ ifneq ($(call bin_path, $(PKG_CONFIG)),)
   ifeq ($(USE_SYSTEM_VORBIS),1)
     VORBIS_CFLAGS ?= $(shell $(PKG_CONFIG) --silence-errors --cflags vorbisfile || true)
     VORBIS_LIBS ?= $(shell $(PKG_CONFIG) --silence-errors --libs vorbisfile || echo -lvorbisfile)
+  endif
+endif
+
+# record system, dedicated server only
+# RS_CURL_CFLAGS/RS_CURL_LIBS (libcurl) may be preset by the caller
+# (Makefile.local) to skip probing
+ifeq ($(RS_STATIC),1)
+  ifneq ($(USE_RECORDSYSTEM),1)
+    $(error RS_STATIC=1 requires USE_RECORDSYSTEM=1)
+  endif
+endif
+ifeq ($(USE_RECORDSYSTEM),1)
+  # own name and own object directory, so the plain server and the record
+  # system server can be built and installed side by side without a make clean
+  DNAME = $(CNAME).rs.ded
+  RS_BUILD_SUFFIX = -rs
+
+  ifeq ($(RS_STATIC),1)
+    # static link: no libcurl, libssl/libcrypto at runtime
+    ifeq ($(strip $(RS_CURL_PREFIX)),)
+      $(error RS_STATIC=1 requires RS_CURL_PREFIX=<prefix> (scripts/build-curl-static.sh prints it))
+    endif
+    RS_CURL_STATIC := $(wildcard $(RS_CURL_PREFIX)/lib/libcurl.a)
+    ifeq ($(strip $(RS_CURL_STATIC)),)
+      $(error RS_STATIC=1: no libcurl.a in $(RS_CURL_PREFIX)/lib (scripts/build-curl-static.sh))
+    endif
+    RS_CURL_CFLAGS := -I$(RS_CURL_PREFIX)/include -DCURL_STATICLIB
+    # the TLS library and zlib sit next to libcurl.a (the script copies them), so
+    # the linker cannot pick a shared one
+    RS_CURL_LIBS := $(RS_CURL_STATIC)
+    ifdef MINGW
+      RS_CURL_LIBS += -lws2_32 -lcrypt32 -lbcrypt -lsecur32 $(wildcard $(RS_CURL_PREFIX)/lib/libz.a)
+    else
+      RS_CURL_LIBS += $(RS_CURL_PREFIX)/lib/libssl.a $(RS_CURL_PREFIX)/lib/libcrypto.a \
+        $(wildcard $(RS_CURL_PREFIX)/lib/libz.a)
+      ifeq ($(PLATFORM),linux)
+        RS_CURL_LIBS += -ldl -lpthread
+      endif
+      ifeq ($(PLATFORM),darwin)
+        # libcurl reads the system proxy settings through these frameworks
+        RS_CURL_LIBS += -lz -lpthread -framework SystemConfiguration -framework CoreFoundation -framework CoreServices
+      endif
+    endif
+  endif
+
+  # libcurl, dynamic for development: pkg-config, then curl-config
+  ifeq ($(origin RS_CURL_LIBS),undefined)
+    ifneq ($(call bin_path, $(PKG_CONFIG)),)
+      RS_CURL_CFLAGS := $(shell $(PKG_CONFIG) --silence-errors --cflags libcurl)
+      RS_CURL_LIBS := $(shell $(PKG_CONFIG) --silence-errors --libs libcurl)
+    endif
+    ifeq ($(strip $(RS_CURL_LIBS)),)
+      CURL_CONFIG := $(shell command -v curl-config 2>/dev/null)
+      ifneq ($(CURL_CONFIG),)
+        RS_CURL_CFLAGS := $(shell $(CURL_CONFIG) --cflags)
+        RS_CURL_LIBS := $(shell $(CURL_CONFIG) --libs)
+      endif
+    endif
+  endif
+  ifeq ($(strip $(RS_CURL_LIBS)),)
+    ifneq ($(BUILD_SERVER),0)
+      $(error USE_RECORDSYSTEM=1 requires libcurl: install libcurl (pkg-config libcurl or curl-config) or set RS_CURL_CFLAGS and RS_CURL_LIBS, or use RS_STATIC=1 with RS_CURL_PREFIX)
+    endif
+  endif
+
+  DED_CFLAGS += -DUSE_RECORDSYSTEM $(RS_CURL_CFLAGS)
+  DED_LDFLAGS += $(RS_CURL_LIBS)
+  ifndef MINGW
+    # the Win32 thread wrapper uses the native API, not pthreads
+    DED_LDFLAGS += -lpthread
   endif
 endif
 
@@ -745,7 +828,7 @@ endef
 
 define DO_DED_CC
 $(echo_cmd) "DED_CC $<"
-$(Q)$(CC) $(CFLAGS) -DDEDICATED -o $@ -c $<
+$(Q)$(CC) $(CFLAGS) $(DED_CFLAGS) -DDEDICATED -o $@ -c $<
 endef
 
 define DO_DED_CC_QVM
@@ -846,6 +929,11 @@ endif
 	@if [ ! -d $(B)/rendv ];then $(MKDIR) $(B)/rendv;fi
 ifneq ($(BUILD_SERVER),0)
 	@if [ ! -d $(B)/ded ];then $(MKDIR) $(B)/ded/qvm;fi
+ifeq ($(USE_RECORDSYSTEM),1)
+	@if [ ! -d $(B)/ded/recordsystem ];then $(MKDIR) $(B)/ded/recordsystem;fi
+	@if [ ! -d $(B)/ded/libcjson ];then $(MKDIR) $(B)/ded/libcjson;fi
+	@if [ ! -d $(B)/ded/libmonocypher ];then $(MKDIR) $(B)/ded/libmonocypher;fi
+endif
 endif
 
 #############################################################################
@@ -1420,6 +1508,58 @@ endif
   $(B)/ded/qvm/vm.o \
   $(B)/ded/qvm/vm_interpreted.o
 
+ifeq ($(USE_RECORDSYSTEM),1)
+  Q3DOBJ += \
+  $(B)/ded/recordsystem/rs_main.o \
+  $(B)/ded/recordsystem/rs_client.o \
+  $(B)/ded/recordsystem/rs_cmds.o \
+  $(B)/ded/recordsystem/rs_chat.o \
+  $(B)/ded/recordsystem/rs_cmdlib.o \
+  $(B)/ded/recordsystem/rs_login.o \
+  $(B)/ded/recordsystem/rs_data.o \
+  $(B)/ded/recordsystem/rs_data_null.o \
+  $(B)/ded/recordsystem/rs_record_queue.o \
+  $(B)/ded/recordsystem/rs_cmd_login.o \
+  $(B)/ded/recordsystem/rs_cmd_version.o \
+  $(B)/ded/recordsystem/rs_cmd_me.o \
+  $(B)/ded/recordsystem/rs_cmd_who.o \
+  $(B)/ded/recordsystem/rs_cmd_servers.o \
+  $(B)/ded/recordsystem/rs_cmd_mapinfo.o \
+  $(B)/ded/recordsystem/rs_cmd_find.o \
+  $(B)/ded/recordsystem/rs_cmd_recent.o \
+  $(B)/ded/recordsystem/rs_cmd_ratemap.o \
+  $(B)/ded/recordsystem/rs_cmd_random.o \
+  $(B)/ded/recordsystem/rs_cmd_time.o \
+  $(B)/ded/recordsystem/rs_cmd_rank.o \
+  $(B)/ded/recordsystem/rs_cmd_ranktime.o \
+  $(B)/ded/recordsystem/rs_cmd_top.o \
+  $(B)/ded/recordsystem/rs_cmd_rankings.o \
+  $(B)/ded/recordsystem/rs_cmd_popular.o \
+  $(B)/ded/recordsystem/rs_cmd_user.o \
+  $(B)/ded/recordsystem/rs_cmd_compare.o \
+  $(B)/ded/recordsystem/rs_cmd_admin.o \
+  $(B)/ded/recordsystem/rs_cmd_challenge.o \
+  $(B)/ded/recordsystem/rs_cmd_help.o \
+  $(B)/ded/recordsystem/rs_records.o \
+  $(B)/ded/recordsystem/rs_demo.o \
+  $(B)/ded/recordsystem/rs_security.o \
+  $(B)/ded/recordsystem/rs_anticheat.o \
+  $(B)/ded/recordsystem/rs_forcelogin.o \
+  $(B)/ded/recordsystem/rs_util.o \
+  $(B)/ded/recordsystem/rs_jobs.o \
+  $(B)/ded/recordsystem/rs_thread.o \
+  $(B)/ded/recordsystem/rs_crypto.o \
+  $(B)/ded/recordsystem/rs_utf8.o \
+  $(B)/ded/recordsystem/rs_http.o \
+  $(B)/ded/recordsystem/rs_http_curl.o \
+  $(B)/ded/recordsystem/rs_http_status.o \
+  $(B)/ded/recordsystem/rs_data_http.o \
+  $(B)/ded/recordsystem/rs_err.o \
+  $(B)/ded/libcjson/cJSON.o \
+  $(B)/ded/libmonocypher/monocypher.o \
+  $(B)/ded/libmonocypher/monocypher-ed25519.o
+endif
+
 ifeq ($(HAVE_VM_COMPILED),true)
   ifeq ($(ARCH),x86)
     Q3DOBJ += $(B)/ded/qvm/vm_x86.o
@@ -1444,7 +1584,7 @@ endif
 $(B)/$(TARGET_SERVER): $(Q3DOBJ)
 	$(echo_cmd) $(Q3DOBJ)
 	$(echo_cmd) "LD $@"
-	$(Q)$(CC) -o $@ $(Q3DOBJ) $(LDFLAGS)
+	$(Q)$(CC) -o $@ $(Q3DOBJ) $(DED_LDFLAGS) $(LDFLAGS)
 
 #############################################################################
 ## CLIENT/SERVER RULES
@@ -1526,6 +1666,16 @@ $(B)/ded/%.o: $(ADIR)/%.s
 	$(DO_AS)
 
 $(B)/ded/%.o: $(SDIR)/%.c
+	$(DO_DED_CC)
+
+$(B)/ded/recordsystem/%.o: $(RSDIR)/%.c
+	$(DO_DED_CC)
+
+# vendored libraries of the record system, built as they are shipped
+$(B)/ded/libcjson/%.o: $(MOUNT_DIR)/libcjson/%.c
+	$(DO_DED_CC)
+
+$(B)/ded/libmonocypher/%.o: $(MOUNT_DIR)/libmonocypher/%.c
 	$(DO_DED_CC)
 
 $(B)/ded/%.o: $(CMDIR)/%.c

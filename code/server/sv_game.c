@@ -83,6 +83,8 @@ Sends a command string to a client
 ===============
 */
 static void SV_GameSendServerCommand( int clientNum, const char *text ) {
+	RS_GameServerCommand( clientNum, text );
+
 	if ( clientNum == -1 ) {
 		SV_SendServerCommand( NULL, "%s", text );
 	} else {
@@ -389,6 +391,7 @@ static intptr_t SV_GameSystemCalls( intptr_t *args ) {
 
 	switch( args[0] ) {
 	case G_PRINT:
+		RS_GamePrint( (const char*)VMA(1) );
 		Com_Printf( "%s", (const char*)VMA(1) );
 		return 0;
 	case G_ERROR:

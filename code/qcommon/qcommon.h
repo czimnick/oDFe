@@ -735,6 +735,9 @@ qboolean FS_FileExists( const char *file );
 
 char   *FS_BuildOSPath( const char *base, const char *game, const char *qpath );
 
+// creates the directories that lead to OSPath, qfalse on success
+qboolean FS_CreatePath( const char *OSPath );
+
 qboolean FS_CompareZipChecksum( const char *zipfile );
 int		FS_GetZipChecksum( const char *zipfile );
 

@@ -14,6 +14,9 @@ OPTION(USE_LOCAL_HEADERS "" ON)
 OPTION(USE_VULKAN "" ON)
 OPTION(USE_SYSTEM_JPEG "" OFF)
 OPTION(USE_RENDERER_DLOPEN "" ON)
+OPTION(USE_RECORDSYSTEM "" OFF)
+OPTION(RS_STATIC "link libcurl statically" OFF)
+SET(RS_CURL_PREFIX "" CACHE PATH "static libcurl prefix (scripts/build-curl-static.sh prints it)")
 
 SET(CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake_modules)
 
@@ -66,12 +69,64 @@ TARGET_COMPILE_DEFINITIONS(botlib PRIVATE BOTLIB)
 AUX_SOURCE_DIRECTORY(code/server SERVER_SRCS)
 list(REMOVE_ITEM SERVER_SRCS code/server/sv_rankings.c)
 
+# record system, dedicated server only
+SET(RECORDSYSTEM_SRCS)
+IF(USE_RECORDSYSTEM)
+	# code/recordsystem/*.c is globbed: it includes rs_data_null.c (the null data
+	# backend, always linked) and rs_data_http.c (the http data backend)
+	AUX_SOURCE_DIRECTORY(code/recordsystem RECORDSYSTEM_SRCS)
+	# vendored libraries of the HTTP backend
+	LIST(APPEND RECORDSYSTEM_SRCS code/libcjson/cJSON.c code/libmonocypher/monocypher.c
+		code/libmonocypher/monocypher-ed25519.c)
+ENDIF()
+
 # universal binary
 ADD_LIBRARY(qcommon OBJECT ${QCOMMON_SRCS} ${SERVER_SRCS})
 
 # dedicated server
-ADD_LIBRARY(qcommon_ded OBJECT ${QCOMMON_SRCS} ${SERVER_SRCS})
+ADD_LIBRARY(qcommon_ded OBJECT ${QCOMMON_SRCS} ${SERVER_SRCS} ${RECORDSYSTEM_SRCS})
 TARGET_COMPILE_DEFINITIONS(qcommon_ded PUBLIC DEDICATED)
+
+IF(USE_RECORDSYSTEM)
+	# the record system server gets its own name, so a plain server and an rs
+	# server can be installed next to each other
+	SET(DNAME "quake3e.rs.ded")
+
+	# libcurl (HTTP backend)
+	IF(RS_STATIC)
+		IF(NOT RS_CURL_PREFIX)
+			MESSAGE(FATAL_ERROR "RS_STATIC requires RS_CURL_PREFIX (scripts/build-curl-static.sh prints it)")
+		ENDIF()
+		IF(NOT EXISTS ${RS_CURL_PREFIX}/lib/libcurl.a)
+			MESSAGE(FATAL_ERROR "no lib/libcurl.a in ${RS_CURL_PREFIX} (scripts/build-curl-static.sh)")
+		ENDIF()
+		SET(CURL_INCLUDE_DIRS ${RS_CURL_PREFIX}/include)
+		SET(CURL_LIBRARIES ${RS_CURL_PREFIX}/lib/libcurl.a)
+		TARGET_COMPILE_DEFINITIONS(qcommon_ded PUBLIC CURL_STATICLIB)
+		IF(WIN32)
+			SET(CURL_LIBRARIES ${CURL_LIBRARIES} ws2_32 crypt32 bcrypt secur32)
+		ELSE()
+			SET(CURL_LIBRARIES ${CURL_LIBRARIES} ${RS_CURL_PREFIX}/lib/libssl.a ${RS_CURL_PREFIX}/lib/libcrypto.a)
+			IF(APPLE)
+				# libcurl reads the system proxy settings through these frameworks
+				SET(CURL_LIBRARIES ${CURL_LIBRARIES} "-framework SystemConfiguration" "-framework CoreFoundation" "-framework CoreServices")
+			ELSEIF(UNIX)
+				SET(CURL_LIBRARIES ${CURL_LIBRARIES} ${CMAKE_DL_LIBS})
+			ENDIF()
+		ENDIF()
+		IF(EXISTS ${RS_CURL_PREFIX}/lib/libz.a)
+			SET(CURL_LIBRARIES ${CURL_LIBRARIES} ${RS_CURL_PREFIX}/lib/libz.a)
+		ELSE()
+			SET(CURL_LIBRARIES ${CURL_LIBRARIES} z)
+		ENDIF()
+	ELSE()
+		FIND_PACKAGE(CURL REQUIRED)
+		SET(CURL_INCLUDE_DIRS ${CURL_INCLUDE_DIR})
+	ENDIF()
+	FIND_PACKAGE(Threads REQUIRED)
+	TARGET_COMPILE_DEFINITIONS(qcommon_ded PUBLIC USE_RECORDSYSTEM)
+	TARGET_INCLUDE_DIRECTORIES(qcommon_ded PUBLIC ${CURL_INCLUDE_DIRS})
+ENDIF()
 
 IF(NO_VM_COMPILED)
 	TARGET_COMPILE_DEFINITIONS(qcommon PRIVATE NO_VM_COMPILED)
@@ -230,4 +285,8 @@ IF(WIN32)
 ELSE()
 	TARGET_LINK_LIBRARIES(${CNAME}${BINEXT} m ${CMAKE_DL_LIBS})
 	TARGET_LINK_LIBRARIES(${DNAME}${BINEXT} m ${CMAKE_DL_LIBS})
+ENDIF()
+
+IF(USE_RECORDSYSTEM)
+	TARGET_LINK_LIBRARIES(${DNAME}${BINEXT} ${CURL_LIBRARIES} Threads::Threads)
 ENDIF()
