@@ -1,0 +1,40 @@
+// recordsystem.cfg - record system with the HTTP backend (local test against the bundled fake API)
+//
+// Copy to <fs_homepath>/defrag/recordsystem.cfg (next to server.cfg) and add "exec recordsystem.cfg"
+// to server.cfg, or start the server with +exec recordsystem.cfg.
+//
+// IMPORTANT: rs_data_backend is LATCHED and read once while the record system starts. Put it on the
+// command line too (+set rs_data_backend http), so it is certain to be set before the start.
+// Guide: docs/recordsystem-getting-started.md
+
+// ---- backend ---------------------------------------------------------------------------------
+set rs_enable           1
+set rs_data_backend     http                          // http = in-game API (default), null = no data
+
+// URL of the in-game API. https:// in production. Plain http:// is accepted ONLY for
+// localhost / 127.0.0.1 / [::1] (a local API server), with a warning in the console.
+set rs_api_url          "http://localhost:8000/api/ingame"
+set rs_api_ca           ""                            // PEM CA bundle for a private CA; empty = library default
+
+// Page the player is sent to for the device login (the confirm page of the API server).
+set rs_login_url        "http://localhost:8000/link"
+
+// ---- login -----------------------------------------------------------------------------------
+set rs_login_password   0                             // no password login on the http backend (ignored there)
+set rs_forcelogin       0                             // 1 = players must link their account before they can play
+set rs_forcelogin_allowspec 0
+
+// ---- record system ---------------------------------------------------------------------------
+set rs_mode             0
+set rs_db_threads       2                             // worker threads of the data layer
+set rs_anticheat        1
+set rs_floodlimit       0
+set rs_noserverdemos    0
+set rs_debug            0                             // 1 = verbose record system log lines
+set rs_admin_message    ""
+
+// The server id is assigned by the API server at the approval; the server needs no id or database
+// setting in this file.
+
+// ---- the name the API server shows in its server list --------------------------------------------
+set sv_hostname         "q3df local http test"

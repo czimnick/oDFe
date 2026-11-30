@@ -1,0 +1,372 @@
+# Builds the record system dedicated server (oDFe.rs.ded) next to the plain
+# builds of build.yml: server only (BUILD_CLIENT=0), USE_RECORDSYSTEM=1 and
+# libcurl + TLS + zlib linked statically (RS_STATIC=1), so the binary has no
+# libcurl/libssl/libcrypto runtime dependency.
+#
+# The static libcurl prefix comes from scripts/build-curl-static.sh and is cached
+# per OS/arch; the smoke test starts the binary and requires the
+# "RecordSystem: initialized" line; the dependency check fails when a dynamic
+# libcurl/OpenSSL library shows up.  The unit job runs the record system unit
+# suites (tests/unit/run_unit.sh) and the self test of the fake API
+# (tests/fake_api); they need neither a server binary nor game assets.  The end-to-end tests
+# of tests/e2e need game assets and run locally only.
+#
+# macOS is built for arm64 only: the static OpenSSL of Homebrew is an arm64
+# build, so an x86_64 macOS binary would need a self-built OpenSSL.
+# Windows is MinGW only (there is no MSVC project configuration for the record
+# system); the MSVC artifact of build.yml stays the plain server.
+
+name: recordsystem
+
+on:
+  pull_request:
+    paths-ignore:
+      - '**.md'
+      - '*.txt'
+      - '.gitignore'
+      - 'docs/*'
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+      - '*.txt'
+      - '.gitignore'
+      - 'docs/*'
+  release:
+    types: [published]
+
+  workflow_dispatch:
+
+jobs:
+  unit:
+    name: recordsystem unit tests
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Install tools
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -y install pkg-config libcurl4-openssl-dev
+
+      - name: Unit tests
+        run: bash tests/unit/run_unit.sh
+
+      - name: Unit tests with AddressSanitizer and UBSan
+        run: RS_UNIT_SANITIZE=1 bash tests/unit/run_unit.sh
+
+  fake-api:
+    name: fake API self test
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install python dependencies
+        run: python3 -m pip install -r tests/requirements.txt
+
+      - name: Self test of the fake API
+        run: python3 -m pytest tests/fake_api -q
+
+  ubuntu:
+    name: recordsystem Ubuntu ${{ matrix.arch }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, x86]
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Install tools
+        run: |
+          if [ "${{ matrix.arch }}" = "x86" ]; then
+            sudo dpkg --add-architecture i386
+            sudo apt-get -qq update
+            sudo apt-get -y install gcc-multilib libssl-dev:i386 zlib1g-dev:i386
+          else
+            sudo apt-get -qq update
+            sudo apt-get -y install libssl-dev zlib1g-dev
+          fi
+
+      - name: Cache static libcurl prefix
+        uses: actions/cache@v4
+        with:
+          path: build/curl-static
+          key: recordsystem-curl-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('scripts/build-curl-static.sh') }}
+
+      - name: Build static libcurl
+        run: |
+          prefix=$(sh scripts/build-curl-static.sh ARCH=${{ matrix.arch }})
+          echo "RS_CURL_PREFIX=$prefix" >> "$GITHUB_ENV"
+
+      - name: Build record system server
+        run: |
+          make install -j"$(nproc)" ARCH=${{ matrix.arch }} COMPILE_ARCH=${{ matrix.arch }} CC=gcc \
+            DESTDIR=bin BUILD_CLIENT=0 USE_SDL=0 USE_CURL=0 USE_RECORDSYSTEM=1 RS_STATIC=1 \
+            RS_CURL_PREFIX="$RS_CURL_PREFIX"
+
+      - name: Smoke test
+        run: |
+          bin=$(find bin -maxdepth 1 -type f -name 'oDFe.rs.ded*' | head -1)
+          [ -n "$bin" ] || { echo "::error::no oDFe.rs.ded binary in bin/"; exit 1; }
+          sh scripts/smoke-recordsystem.sh "$bin"
+
+      - name: Check dynamic dependencies
+        run: |
+          bin=$(find bin -maxdepth 1 -type f -name 'oDFe.rs.ded*' | head -1)
+          [ -n "$bin" ] || { echo "::error::no oDFe.rs.ded binary in bin/"; exit 1; }
+          echo "dynamic dependencies of $bin:"
+          ldd "$bin"
+          if ldd "$bin" | grep -Eiq 'libcurl|libssl|libcrypto'; then
+            echo "::error::$bin links a dynamic libcurl/OpenSSL library"
+            exit 1
+          fi
+
+      - name: Package artifact
+        run: |
+          mkdir -p artifact
+          cp bin/oDFe.rs.ded* artifact/
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: recordsystem-linux-${{ matrix.arch }}
+          path: artifact
+          if-no-files-found: error
+          retention-days: 5
+
+  ubuntu-arm64:
+    name: recordsystem Ubuntu ARM64
+    runs-on: ubuntu-22.04-arm
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Install tools
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -y install libssl-dev zlib1g-dev
+
+      - name: Cache static libcurl prefix
+        uses: actions/cache@v4
+        with:
+          path: build/curl-static
+          key: recordsystem-curl-${{ runner.os }}-aarch64-${{ hashFiles('scripts/build-curl-static.sh') }}
+
+      - name: Build static libcurl
+        run: |
+          prefix=$(sh scripts/build-curl-static.sh ARCH=aarch64)
+          echo "RS_CURL_PREFIX=$prefix" >> "$GITHUB_ENV"
+
+      - name: Build record system server
+        run: |
+          make install -j"$(nproc)" ARCH=aarch64 CC=gcc \
+            DESTDIR=bin BUILD_CLIENT=0 USE_SDL=0 USE_CURL=0 USE_RECORDSYSTEM=1 RS_STATIC=1 \
+            RS_CURL_PREFIX="$RS_CURL_PREFIX"
+
+      - name: Smoke test
+        run: |
+          bin=$(find bin -maxdepth 1 -type f -name 'oDFe.rs.ded*' | head -1)
+          [ -n "$bin" ] || { echo "::error::no oDFe.rs.ded binary in bin/"; exit 1; }
+          sh scripts/smoke-recordsystem.sh "$bin"
+
+      - name: Check dynamic dependencies
+        run: |
+          bin=$(find bin -maxdepth 1 -type f -name 'oDFe.rs.ded*' | head -1)
+          [ -n "$bin" ] || { echo "::error::no oDFe.rs.ded binary in bin/"; exit 1; }
+          echo "dynamic dependencies of $bin:"
+          ldd "$bin"
+          if ldd "$bin" | grep -Eiq 'libcurl|libssl|libcrypto'; then
+            echo "::error::$bin links a dynamic libcurl/OpenSSL library"
+            exit 1
+          fi
+
+      - name: Package artifact
+        run: |
+          mkdir -p artifact
+          cp bin/oDFe.rs.ded* artifact/
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: recordsystem-linux-aarch64
+          path: artifact
+          if-no-files-found: error
+          retention-days: 5
+
+  macos:
+    name: recordsystem macOS arm64
+    runs-on: macos-15
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Trust taps
+        run: brew trust aws/tap azure/bicep
+
+      - name: Install tools
+        run: brew install coreutils openssl@3
+
+      - name: Cache static libcurl prefix
+        uses: actions/cache@v4
+        with:
+          path: build/curl-static
+          key: recordsystem-curl-${{ runner.os }}-aarch64-${{ hashFiles('scripts/build-curl-static.sh') }}
+
+      - name: Build static libcurl
+        run: |
+          prefix=$(sh scripts/build-curl-static.sh ARCH=aarch64)
+          echo "RS_CURL_PREFIX=$prefix" >> "$GITHUB_ENV"
+
+      - name: Build record system server
+        run: |
+          make install -j"$(sysctl -n hw.logicalcpu)" ARCH=aarch64 CC=clang \
+            DESTDIR=bin BUILD_CLIENT=0 USE_SDL=0 USE_CURL=0 USE_RECORDSYSTEM=1 RS_STATIC=1 \
+            RS_CURL_PREFIX="$RS_CURL_PREFIX" INSTALL=ginstall STRIP=echo
+
+      - name: Smoke test
+        run: |
+          bin=$(find bin -maxdepth 1 -type f -name 'oDFe.rs.ded*' | head -1)
+          [ -n "$bin" ] || { echo "::error::no oDFe.rs.ded binary in bin/"; exit 1; }
+          sh scripts/smoke-recordsystem.sh "$bin"
+
+      - name: Check dynamic dependencies
+        run: |
+          bin=$(find bin -maxdepth 1 -type f -name 'oDFe.rs.ded*' | head -1)
+          [ -n "$bin" ] || { echo "::error::no oDFe.rs.ded binary in bin/"; exit 1; }
+          echo "dynamic dependencies of $bin:"
+          otool -L "$bin"
+          if otool -L "$bin" | grep -Eiq 'libcurl|libssl|libcrypto'; then
+            echo "::error::$bin links a dynamic libcurl/OpenSSL library"
+            exit 1
+          fi
+
+      - name: Package artifact
+        run: |
+          mkdir -p artifact
+          cp bin/oDFe.rs.ded* artifact/
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: recordsystem-macos-arm64
+          path: artifact
+          if-no-files-found: error
+          retention-days: 5
+
+  windows:
+    name: recordsystem Windows ${{ matrix.arch }}
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        # MSYS2 no longer ships 32-bit (mingw-w64-i686) packages
+        arch: [x86_64]
+        include:
+          - arch: x86_64
+            msystem: MINGW64
+            prefix: mingw-w64-x86_64
+
+    defaults:
+      run:
+        shell: msys2 {0}
+
+    steps:
+      - uses: msys2/setup-msys2@v2
+        with:
+          install: base-devel ${{ matrix.prefix }}-binutils ${{ matrix.prefix }}-make ${{ matrix.prefix }}-gcc ${{ matrix.prefix }}-cmake ${{ matrix.prefix }}-zlib
+          msystem: ${{ matrix.msystem }}
+          path-type: minimal
+          release: false
+          update: false
+          cache: false
+
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Cache static libcurl prefix
+        uses: actions/cache@v4
+        with:
+          path: build/curl-static
+          key: recordsystem-curl-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('scripts/build-curl-static.sh') }}
+
+      - name: Build static libcurl
+        run: |
+          prefix=$(sh scripts/build-curl-static.sh ARCH=${{ matrix.arch }})
+          # make's wildcard and the native gcc need a Windows path on MSYS2
+          if command -v cygpath >/dev/null 2>&1; then prefix=$(cygpath -m "$prefix"); fi
+          echo "RS_CURL_PREFIX=$prefix" >> "$GITHUB_ENV"
+
+      - name: Build record system server
+        run: |
+          make install -j"$(nproc)" ARCH=${{ matrix.arch }} COMPILE_ARCH=${{ matrix.arch }} CC=gcc \
+            DESTDIR=bin BUILD_CLIENT=0 USE_SDL=0 USE_CURL=0 USE_RECORDSYSTEM=1 RS_STATIC=1 \
+            RS_CURL_PREFIX="$RS_CURL_PREFIX"
+
+      - name: Smoke test
+        run: |
+          bin=$(find bin -maxdepth 1 -type f -name 'oDFe.rs.ded*' | head -1)
+          [ -n "$bin" ] || { echo "::error::no oDFe.rs.ded binary in bin/"; exit 1; }
+          sh scripts/smoke-recordsystem.sh "$bin"
+
+      - name: Check dynamic dependencies
+        run: |
+          bin=$(find bin -maxdepth 1 -type f -name 'oDFe.rs.ded*' | head -1)
+          [ -n "$bin" ] || { echo "::error::no oDFe.rs.ded binary in bin/"; exit 1; }
+          echo "dynamic dependencies of $bin:"
+          objdump -p "$bin" | grep 'DLL Name' || true
+          if objdump -p "$bin" | grep -Eiq 'DLL Name: (libcurl|libssl|libcrypto)'; then
+            echo "::error::$bin links a dynamic libcurl/OpenSSL library"
+            exit 1
+          fi
+
+      - name: Package artifact
+        run: |
+          mkdir -p artifact
+          cp bin/oDFe.rs.ded* artifact/
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: recordsystem-windows-${{ matrix.arch }}
+          path: artifact
+          if-no-files-found: error
+          retention-days: 5
+
+  # build.yml attaches its archives to the release; mirror that for the record
+  # system server so a release carries the static server too
+  release-recordsystem:
+    if: ${{ github.event_name == 'release' }}
+    needs: [unit, ubuntu, ubuntu-arm64, macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download Artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: recordsystem-*
+          path: recordsystem
+
+      - name: Create archive
+        run: |
+          mkdir -p out
+          (cd recordsystem && 7z a -r ../out/oDFe-recordsystem.zip .)
+
+      - name: Upload archive
+        uses: "svenstaro/upload-release-action@latest"
+        with:
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
+          tag: ${{ github.ref }}
+          overwrite: true
+          file: out/oDFe-recordsystem.zip
