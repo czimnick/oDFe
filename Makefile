@@ -295,7 +295,7 @@ ifeq ($(USE_RECORDSYSTEM),1)
     # the linker cannot pick a shared one
     RS_CURL_LIBS := $(RS_CURL_STATIC)
     ifdef MINGW
-      RS_CURL_LIBS += -lws2_32 -lcrypt32 -lbcrypt -lsecur32 $(wildcard $(RS_CURL_PREFIX)/lib/libz.a)
+      RS_CURL_LIBS += -lws2_32 -liphlpapi -lcrypt32 -lbcrypt -lsecur32 $(wildcard $(RS_CURL_PREFIX)/lib/libz.a)
     else
       RS_CURL_LIBS += $(RS_CURL_PREFIX)/lib/libssl.a $(RS_CURL_PREFIX)/lib/libcrypto.a \
         $(wildcard $(RS_CURL_PREFIX)/lib/libz.a)
