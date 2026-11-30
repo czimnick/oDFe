@@ -330,6 +330,9 @@ static void SV_MapRestart_f( void ) {
 	sv.state = SS_GAME;
 	sv.restarting = qfalse;
 
+	// a new match on the same map begins here
+	RS_MapRestart();
+
 	// connect and begin all the clients
 	for ( i = 0; i < sv.maxclients; i++ ) {
 		client = &svs.clients[i];

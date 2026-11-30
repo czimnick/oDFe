@@ -146,3 +146,94 @@ Several Makefile options are available for linux/mingw/macos builds:
 Example:
 
 `make BUILD_SERVER=0 USE_RENDERER_DLOPEN=0 RENDERER_DEFAULT=vulkan` - which means do not build dedicated binary, build client with single static vulkan renderer
+
+---
+
+### Record system server (oDFe.rs.ded)
+
+The record system (`USE_RECORDSYSTEM=1`, see [Record system](README.md#record-system)
+and [tests/README.md](tests/README.md)) is built into
+the dedicated server only. It ships as a **separate** binary next to the plain
+server:
+
+* `oDFe.ded.<arch>` - the plain dedicated server, unchanged: no record system and no
+  new dependencies. Building with default options keeps producing exactly this
+  artifact.
+* `oDFe.rs.ded.<arch>` - the record system server: same engine, plus the record
+  system, built with `USE_RECORDSYSTEM=1 BUILD_CLIENT=0`. It needs libcurl only.
+
+Both binaries have their own name and their own build directory
+(`build/release-<platform>-<arch>` and `build/release-<platform>-<arch>-rs`), so
+`make` of one variant never mixes object files with the other and no `make clean`
+is needed when switching. `make install DESTDIR=<dir>` installs both next to each
+other.
+
+#### Static record system server (recommended for distribution)
+
+The record system server links libcurl, its TLS library and zlib **statically** with
+`RS_STATIC=1`, so the binary has no `libcurl`, `libssl` or `libcrypto` runtime
+dependency. Build the static libcurl prefix once with the helper script (it downloads
+a pinned libcurl release, verifies its checksum and builds it with CMake; the prefix
+path is printed on stdout):
+
+```sh
+curl_prefix=$(scripts/build-curl-static.sh)        # host arch
+make BUILD_CLIENT=0 USE_RECORDSYSTEM=1 RS_STATIC=1 RS_CURL_PREFIX="$curl_prefix"
+```
+
+The script needs a POSIX shell, `curl` or `wget`, `tar`, CMake, `make` and a C
+compiler; its header lists all variables (`ARCH`, `PREFIX`, `OPENSSL_ROOT_DIR`, ...).
+`ARCH=x86` builds the 32-bit i386 prefix with `-m32` (needs `gcc-multilib` and the
+32-bit libraries). On Linux and macOS libcurl uses OpenSSL (Linux needs its development
+files, macOS `brew install openssl@3`); on MSYS2 libcurl is built with Schannel instead,
+so no OpenSSL libraries are needed there.
+
+The static prefix may also be prepared by hand. It has to contain `include/curl/curl.h`,
+`lib/libcurl.a`, on Linux/macOS `lib/libssl.a` and `lib/libcrypto.a`, and `lib/libz.a` on
+Linux/Windows. Point `RS_CURL_PREFIX` at that directory.
+
+CMake does the same with `-DRS_STATIC=ON -DRS_CURL_PREFIX=<prefix>`. The MSVC solution
+has no record system configuration: the Windows record system server is MinGW-only.
+
+#### Data layer and build options
+
+The record system reaches its data through one data layer (`code/recordsystem/rs_data.h`).
+Its backends are plug-ins. The cvar `rs_data_backend` selects one by name at start
+(latched, see [docs/recordsystem-http.md](docs/recordsystem-http.md)):
+
+* `http` (the default): the in-game API ([docs/ingame-api/openapi.yaml](docs/ingame-api/openapi.yaml); q3df.org is the reference deployment).
+* `null`: no data. Every call answers "unavailable", the record system stays inactive
+  and the server runs as usual.
+
+Adding a backend: [code/recordsystem/README.md](code/recordsystem/README.md), "Adding a
+data backend".
+
+* `make BUILD_CLIENT=0 USE_RECORDSYSTEM=1` needs libcurl only: development libcurl
+  through `pkg-config libcurl` or `curl-config`.
+* Static libcurl for distribution: see the section above. CMake: `-DRS_STATIC=ON
+  -DRS_CURL_PREFIX=<prefix>`. Tested: macOS arm64 (static libcurl 8.23.0 with OpenSSL;
+  the server binary grows from 1.0 MB with the dynamic libcurl to 6.8 MB). Not built by
+  the author: Linux i386/x86_64/arm64, MSYS2/MinGW (Schannel), the CMake static path,
+  GitHub CI.
+
+#### Runtime files
+
+The server needs no database file and no database credentials. Its only state file is
+`<fs_homepath>/defrag/rs_server.key`, created at the first start (see
+[docs/recordsystem-getting-started.md](docs/recordsystem-getting-started.md) and
+[docs/recordsystem-http.md](docs/recordsystem-http.md)). The cvars are described in
+[docs/recordsystem.cfg.example](docs/recordsystem.cfg.example).
+
+#### In-game login
+
+Players log in with a one-time device code, not with a password: `!login` prints a
+code, the player confirms it on `rs_login_url` (default `https://q3df.org/link`) while
+logged in, and the server polls the API server for the confirmed code. A
+code is valid 10 minutes. The flow, the limits and the API calls are in
+[docs/recordsystem-login.md](docs/recordsystem-login.md). While the API cannot start a
+login, `!login` answers `login service not available (contact an admin)`.
+
+| cvar | default | meaning |
+| --- | --- | --- |
+| `rs_login_url` | `https://q3df.org/link` | confirm page shown with the code |
+| `rs_login_password` | `0` | `0`: passwords are swallowed (device login only); `1`: the `login <user> <pass>` is accepted where the data backend has passwords (the http backend has none, so there it has no effect) |

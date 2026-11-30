@@ -1638,6 +1638,12 @@ void SV_Frame( int msec ) {
 	// reset current and build new snapshot on first query
 	SV_IssueNewSnapshot();
 
+	// world state is final for this frame, let the record system look at it.
+	// It runs after SV_IssueNewSnapshot because the server demo recorder
+	// builds a snapshot with the engine builder, which shares the common
+	// snapshot frame of this server frame with the client snapshots below.
+	RS_Frame();
+
 	// send messages back to the clients
 	SV_SendClientMessages();
 

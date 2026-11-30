@@ -50,9 +50,12 @@ A normal server packet will look like:
 SV_EmitPacketEntities
 
 Writes a delta update of an entityState_t list to the message.
+
+Non-static because the server demo recorder (code/recordsystem/rs_demo.c)
+writes the same entity list to a file instead of to a client.
 =============
 */
-static void SV_EmitPacketEntities( const clientSnapshot_t *from, const clientSnapshot_t *to, msg_t *msg ) {
+void SV_EmitPacketEntities( const clientSnapshot_t *from, const clientSnapshot_t *to, msg_t *msg ) {
 	entityState_t	*oldent, *newent;
 	int		oldindex, newindex;
 	int		oldnum, newnum;
@@ -578,7 +581,7 @@ static void SV_BuildCommonSnapshot( void )
 
 /*
 =============
-SV_BuildClientSnapshot
+SV_BuildClientSnapshotInto
 
 Decides which entities are going to be visible to the client, and
 copies off the playerstate and areabits.
@@ -587,19 +590,21 @@ This properly handles multiple recursive portals, but the render
 currently doesn't.
 
 For viewing through other player's eyes, clent can be something other than client->gentity
+
+The frame is caller provided so the server demo recorder can build the
+snapshot of this server frame without touching client->frames[].  Its ent[]
+entries point into the shared common snapshot, the caller has to copy the
+entityState_t values before the next SV_IssueNewSnapshot() call.
 =============
 */
-static void SV_BuildClientSnapshot( client_t *client ) {
+void SV_BuildClientSnapshotInto( client_t *client, clientSnapshot_t *frame ) {
 	vec3_t						org;
-	clientSnapshot_t			*frame;
 	snapshotEntityNumbers_t		entityNumbers;
 	int							i, cl;
 	svEntity_t					*svEnt;
 	int							clientNum;
 	playerState_t				*ps;
 
-	// this is the frame we are creating
-	frame = &client->frames[ client->netchan.outgoingSequence & PACKET_MASK ];
 	cl = client - svs.clients;
 
 	// clear everything in this snapshot
@@ -676,6 +681,16 @@ static void SV_BuildClientSnapshot( client_t *client ) {
 	for ( i = 0 ; i < entityNumbers.numSnapshotEntities ; i++ )	{
 		frame->ents[ i ] = svs.currFrame->ents[ entityNumbers.snapshotEntities[ i ] ];
 	}
+}
+
+
+/*
+=============
+SV_BuildClientSnapshot
+=============
+*/
+static void SV_BuildClientSnapshot( client_t *client ) {
+	SV_BuildClientSnapshotInto( client, &client->frames[ client->netchan.outgoingSequence & PACKET_MASK ] );
 }
 
 

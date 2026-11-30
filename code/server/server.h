@@ -394,6 +394,12 @@ void SV_SendMessageToClient( msg_t *msg, client_t *client );
 void SV_SendClientMessages( void );
 void SV_SendClientSnapshot( client_t *client );
 
+// build the snapshot of this server frame into a caller provided frame
+// instead of client->frames[], used by the server demo recorder
+void SV_BuildClientSnapshotInto( client_t *client, clientSnapshot_t *frame );
+// delta encode a packet entities list, used by the server demo recorder
+void SV_EmitPacketEntities( const clientSnapshot_t *from, const clientSnapshot_t *to, msg_t *msg );
+
 void SV_InitSnapshotStorage( void );
 void SV_IssueNewSnapshot( void );
 
@@ -499,3 +505,7 @@ void SV_LoadFilters( const char *filename );
 const char *SV_RunFilters( const char *userinfo, const netadr_t *addr );
 void SV_AddFilter_f( void );
 void SV_AddFilterCmd_f( void );
+
+// record system hook interface, no-ops unless USE_RECORDSYSTEM is built in;
+// included last because the hooks take client_t and usercmd_t arguments
+#include "../recordsystem/rs_public.h"

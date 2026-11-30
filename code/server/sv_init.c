@@ -416,6 +416,9 @@ void SV_SpawnServer( const char *mapname, qboolean killBots ) {
 	qboolean	isBot;
 	const char	*p;
 
+	// close the record system state of the map that is being left
+	RS_MapEnd();
+
 	// shut down the existing game if it is running
 	SV_ShutdownGameProgs();
 
@@ -682,6 +685,9 @@ void SV_SpawnServer( const char *mapname, qboolean killBots ) {
 	// to all clients
 	sv.state = SS_GAME;
 
+	// the new map is playable, a new match begins here
+	RS_MapStart();
+
 	// send a heartbeat now so the master will get up to date info
 	SV_Heartbeat_f();
 
@@ -834,6 +840,8 @@ void SV_Init( void )
 	SV_TrackCvarChanges();
 
 	SV_InitChallenger();
+
+	RS_Init();
 }
 
 
@@ -881,6 +889,10 @@ before Sys_Quit or Sys_Error
 ================
 */
 void SV_Shutdown( const char *finalmsg ) {
+	// keep this before the com_sv_running check, the record system has to
+	// release its resources on the Com_Error drop paths as well
+	RS_Shutdown();
+
 	if ( !com_sv_running || !com_sv_running->integer ) {
 		return;
 	}

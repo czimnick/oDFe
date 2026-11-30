@@ -84,3 +84,39 @@ Discord channel: https://discord.com/invite/ZG4dKNVQJu
 * https://github.com/ioquake/ioq3
 * https://github.com/kennyalive/Quake-III-Arena-Kenny-Edition
 * https://github.com/OpenArena/engine
+
+## Record system
+
+The record system (`USE_RECORDSYSTEM=1`) runs the DeFRaG chat commands of the server
+(`!time`, `!top`, `!rank`, `!compare`, `!popular`, the player profiles and the device
+login) and records the finished runs. Its data lives on an API server and is
+reached through the in-game API (`docs/ingame-api/openapi.yaml`), so the game server holds no database
+credentials; it keeps only its own key file. It ships as a separate dedicated server,
+`oDFe.rs.ded`, next to the plain `oDFe.ded`; see
+[Record system server](BUILD.md#record-system-server-odfersded) in BUILD.md.
+Setting up a local test server against an API server:
+[docs/recordsystem-getting-started.md](docs/recordsystem-getting-started.md).
+Developer overview and how to test changes:
+[code/recordsystem/README.md](code/recordsystem/README.md).
+
+### Known limits
+
+* A request to the API server that is not answered in time (connect 2 s, total 5 s, see
+  [docs/recordsystem-http.md](docs/recordsystem-http.md)) or that fails makes the
+  command answer the "can't reach the record service" text. The command is not retried.
+  While the circuit breaker is open (10 s, or the `Retry-After` of the API server), the calls
+  fail at once without a request. Finished runs are not affected: they are queued and
+  delivered when the API server answers again.
+* The heavy commands (`!popular`, `!find`, `!random`, `!top countries`,
+  `!top combined`, `!rankings` and the `stats`/`played`/`improved`/`beaten`
+  lists of `!user`/`!my`) answer "Command system busy, try again." while
+  another command of the same class is in flight, and for 5 s after a run that
+  itself took 1 s or more.
+* `!popular`, `mostplayed`, `mostimproved` and `timehistory` count hidden runs.
+* The plain `!top` list counts rows: a run record stored as mode -1 and as
+  mode 0 is listed twice (the `loggedin` and the player lists de-duplicate).
+* A reply line is at most 1022 bytes (`SV_SendServerCommand` drops longer
+  commands); a long listing is cut and answered with
+  "Output truncated, please narrow the query.".
+* `!admin getips` skips inactive slots and `!admin rename` applies the defrag
+  name rules (16 visible characters, no characters the game cannot render).

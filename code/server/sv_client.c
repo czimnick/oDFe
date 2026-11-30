@@ -481,6 +481,7 @@ void SV_DirectConnect( const netadr_t *from ) {
 	const char		*password;
 	int			startIndex;
 	intptr_t	denied;
+	const char		*rsdenied;
 	int			count;
 	int			cl_proto, sv_proto;
 	const char	*ip, *info, *v;
@@ -788,6 +789,14 @@ gotnewcl:
 		SV_SaveSequences();
 	}
 
+	// give the record system a chance to reject this connection
+	rsdenied = RS_ClientConnect( newcl );
+	if ( rsdenied ) {
+		NET_OutOfBandPrint( NS_SERVER, from, "print\n%s\n", rsdenied );
+		Com_DPrintf( "RecordSystem rejected a connection: %s.\n", rsdenied );
+		return;
+	}
+
 	// get the game a chance to reject this connection or modify the userinfo
 	denied = VM_Call( gvm, 3, GAME_CLIENT_CONNECT, clientNum, qtrue, qfalse ); // firstTime = qtrue
 	if ( denied ) {
@@ -883,6 +892,10 @@ void SV_DropClient( client_t *drop, const char *reason ) {
 	if ( reason ) {
 		SV_SendServerCommand( NULL, "print \"%s" S_COLOR_WHITE " %s\n\"", name, reason );
 	}
+
+	// let the record system close its per-client state while name and
+	// address are still valid
+	RS_ClientDisconnect( drop );
 
 	// call the prog function for removing a client
 	// this will remove the body, among other things
@@ -1192,6 +1205,8 @@ void SV_ClientEnterWorld( client_t *client ) {
 
 	// call the game begin function
 	VM_Call( gvm, 1, GAME_CLIENT_BEGIN, clientNum );
+
+	RS_ClientBegin( client );
 }
 
 
@@ -1897,8 +1912,18 @@ static void SV_UpdateUserinfo_f( client_t *cl ) {
 	Q_strncpyz( cl->userinfo, info, sizeof( cl->userinfo ) );
 
 	SV_UserinfoChanged( cl, qtrue, qtrue ); // update userinfo, run filter
+
+	// the record system polices the name before the game sees it, otherwise the
+	// game broadcasts control characters and bytes the renderer crashes on
+	if ( !RS_ClientNamePolicy( cl ) ) {
+		SV_DropClient( cl, "userinfo string length exceeded" );
+		return;
+	}
+
 	// call prog code to allow overrides
 	VM_Call( gvm, 1, GAME_CLIENT_USERINFO_CHANGED, cl - svs.clients );
+
+	RS_ClientUserinfoChanged( cl );
 }
 
 extern int SV_Strlen( const char *str );
@@ -2028,6 +2053,12 @@ qboolean SV_ExecuteClientCommand( client_t *cl, const char *s ) {
 
 	Cmd_TokenizeString( s );
 
+	// the record system may consume the command before the server command
+	// table or the game see it, this also covers the bot path
+	if ( RS_ClientCommand( cl ) ) {
+		return qtrue;
+	}
+
 	// malicious users may try using too many string commands
 	// to lag other players.  If we decide that we want to stall
 	// the command, we will stop processing the rest of the packet,
@@ -2076,7 +2107,10 @@ qboolean SV_ExecuteClientCommand( client_t *cl, const char *s ) {
 				Cmd_Args_Sanitize( "\n\r;" ); // handle ';' for OSP
 			else
 				Cmd_Args_Sanitize( "\n\r" );
+			// the game echoes chat through G_PRINT here, no record line is real
+			RS_GameCommandBegin();
 			VM_Call( gvm, 1, GAME_CLIENT_COMMAND, cl - svs.clients );
+			RS_GameCommandEnd();
 		}
 	}
 
@@ -2101,7 +2135,12 @@ static qboolean SV_ClientCommand( client_t *cl, msg_t *msg ) {
 		return qtrue;
 	}
 
-	Com_DPrintf( "clientCommand: %s : %i : %s\n", cl->name, seq, s );
+	if ( RS_IsSensitiveCommand( s ) ) {
+		// never put a login password into the server log
+		Com_DPrintf( "clientCommand: %s : %i : <hidden>\n", cl->name, seq );
+	} else {
+		Com_DPrintf( "clientCommand: %s : %i : %s\n", cl->name, seq, s );
+	}
 
 	// drop the connection if we have somehow lost commands
 	if ( seq - cl->lastClientCommand > 1 ) {
@@ -2132,11 +2171,16 @@ Also called by bot code
 ==================
 */
 void SV_ClientThink (client_t *cl, usercmd_t *cmd) {
-	cl->lastUsercmd = *cmd;
-
 	if ( cl->state != CS_ACTIVE ) {
+		cl->lastUsercmd = *cmd;
 		return;		// may have been kicked during the last usercmd
 	}
+
+	// the record system corrects the usercmd (cheat clamp, stall) before the
+	// engine copy and the game see it
+	RS_ClientThink( cl, cmd );
+
+	cl->lastUsercmd = *cmd;
 
 	VM_Call( gvm, 1, GAME_CLIENT_THINK, cl - svs.clients );
 }

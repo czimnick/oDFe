@@ -1,0 +1,2393 @@
+openapi: 3.1.0
+info:
+  title: q3df.org in-game API
+  version: "1"
+  description: |
+    JSON over HTTPS between a defrag game server (oDFe record system, `rs_data_backend http`) and
+    an API server (for example q3df.org). Registration and approval flow, signing scheme and limits are
+    described below. This file is the contract:
+    every request and response is bounded and uses the limits of `rs_data.h`.
+
+    Conventions:
+    - All calls are `POST` with a JSON body, except `GET /servers` and `GET /ping` (no body).
+      Player names and addresses therefore never appear in URLs or access logs.
+    - Header `X-Ingame-Api: 1` on every request and response.
+    - UTF-8 on the wire. The game converts to and from Latin1 at the boundary.
+    - Requests reject unknown fields (`additionalProperties: false`). Clients must ignore unknown
+      fields of responses, so the website can add fields without a new version.
+    - Lookups mirror the `found` flags of the game structs: a missing player, map or server is a
+      200 with `found` false (or an empty list), not a 404.
+    - Every endpoint except `register-server` takes the session token in
+      `Authorization: Bearer`. The calling server is derived from the token. No body carries a
+      server id, so a server cannot act for another one.
+    - Error body `{"error": {"code": "...", "text": "..."}}`, see `ErrorCode`.
+    - Body limits: 32 KiB for `register-server`, 8 KiB for every other request. Responses are at
+      most 64 KiB. Content type `application/json; charset=utf-8`.
+servers:
+  - url: https://q3df.org/api/ingame
+    description: Production. TLS is mandatory, there is no plain HTTP endpoint.
+  - url: http://localhost:8000/api/ingame
+    description: Local development stack (`make dev`).
+security:
+  - bearerAuth: []
+tags:
+  - {name: Registration, description: "Self registration, approval state and the session token."}
+  - {name: Login, description: "Device login of players (the website page /link confirms the code)."}
+  - {name: Users, description: "Player lookups and statistics."}
+  - {name: Admin, description: "Server admin rights and log."}
+  - {name: Ranks, description: "Times, ranks, top lists, feeds."}
+  - {name: Maps, description: "Map catalogue and ratings."}
+  - {name: Servers, description: "Live server list and who is online."}
+  - {name: Records, description: "Record ingest."}
+  - {name: Meta, description: "Health."}
+paths:
+  /register-server:
+    post:
+      operationId: registerServer
+      tags: [Registration]
+      summary: Register, heartbeat and status push (signed)
+      description: |
+        The only call that is not authenticated by a bearer token. It does four jobs: the first
+        contact of a new key creates a pending registration, a call of an approved key returns a
+        session token and refreshes the 120 second window, every call pushes the live status of the
+        server, and it detects an address
+        change.
+
+        **Signature.** Headers: `X-Server-Key-Id` (SHA-256 of the 32 byte public key, 64 lower case hex),
+        `X-Timestamp` (unix seconds, UTC, at most 60 seconds from the website clock) and
+        `X-Signature` (Ed25519, 128 lower case hex). The signed bytes are the UTF-8 string
+
+        ```
+        Q3DF-INGAME-V1\n<METHOD>\n<PATH>\n<X-Timestamp>\n<X-Server-Key-Id>\n<SHA-256 hex of the raw body>
+        ```
+
+        with `METHOD` = `POST` and `PATH` = `/api/ingame/register-server`, exactly as sent, no query
+        string, lines separated by a single LF, no trailing LF. The body hash is over the bytes on the
+        wire, so the client signs what it sends. Replays are stopped by the body field `nonce` (one
+        use per key within 120 seconds).
+
+        **Answers.** `200` approved: token and server id. `202` pending or reapproval_pending: no
+        token, the game waits `retry_after` seconds and prints the fingerprint once. `403` rejected or
+        disabled. `503 queue_full` with `Retry-After` when 10 unknown keys are already pending.
+        Wrong signature, clock skew and replays are `401`.
+
+        **Rate limit:** Per key: 1 call per 5 seconds sustained (burst 3). Per source address before the signature is checked: 30 calls per minute, 6 per minute for keys that are not approved.
+      security:
+        - serverSignature: []
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+        - name: X-Server-Key-Id
+          in: header
+          required: true
+          description: SHA-256 of the public key, 64 lower case hex characters.
+          schema: {type: string, pattern: '^[0-9a-f]{64}$'}
+        - name: X-Timestamp
+          in: header
+          required: true
+          description: Unix seconds, UTC. At most 60 seconds from the website clock.
+          schema: {type: string, pattern: '^[0-9]{10}$'}
+        - name: X-Signature
+          in: header
+          required: true
+          description: Ed25519 signature of the canonical string, 128 lower case hex characters.
+          schema: {type: string, pattern: '^[0-9a-f]{128}$'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RegisterRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RegisterApproved'}
+        '202':
+          description: |
+            The key is registered but not approved (`pending`), or an approved server appeared from a new address (`reapproval_pending`). No token. Game: `RS_ERR_UNAVAILABLE` for the calling job, keeps the heartbeat loop with `retry_after`, prints the fingerprint once.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RegisterPending'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /login/start:
+    post:
+      operationId: loginStart
+      tags: [Login]
+      summary: New device login code for a slot
+      description: |
+        Invalidates the previous pending or confirmed code of the slot (server and slot number) and creates a new one valid for 600 seconds. The code comes from a CSPRNG on the website. `RS_DataLoginStart`.
+
+        **Rate limit:** 30 per minute per server (`RS_LOGIN_SERVER_START_MAX`).
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LoginStartRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LoginStartResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /login/poll:
+    post:
+      operationId: loginPoll
+      tags: [Login]
+      summary: Poll the codes of the server
+      description: |
+        One call for every pending code of the calling server. Only decided codes get a row. A confirmed code is consumed atomically (`status` 1 to 2); only the call that consumes it answers `applied`. If the answer is lost, the next poll of the same server for the same id repeats `applied` for 60 seconds after the consume. `RS_DataLoginPoll`.
+
+        **Rate limit:** 1 per second per server (the game polls every 3 seconds).
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LoginPollRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LoginPollResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /login/cancel:
+    post:
+      operationId: loginCancel
+      tags: [Login]
+      summary: Cancel a pending code
+      description: |
+        Best effort. Pending or confirmed codes of the calling server with this id get `status` 3. Idempotent. `RS_DataLoginCancel`.
+
+        **Rate limit:** 30 per minute per server.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LoginCancelRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Ok'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /user/touch-login:
+    post:
+      operationId: userTouchLogin
+      tags: [Login]
+      summary: File the account under the calling server
+      description: |
+        Marks the user as logged in on the calling server and updates the last activity and last login times (server clock). Called by the game after `applied`. Idempotent. `RS_DataUserTouchLogin`.
+
+        **Rate limit:** Default read limit.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UserActionRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Ok'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /user/logout:
+    post:
+      operationId: userLogout
+      tags: [Login]
+      summary: The account is no longer on a server
+      description: |
+        Marks the user as logged out of the calling server. Idempotent. `RS_DataUserLogout`.
+
+        **Rate limit:** Default read limit.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UserActionRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Ok'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /user/find:
+    post:
+      operationId: userFind
+      tags: [Users]
+      summary: Fuzzy player lookup
+      description: |
+        `RS_DataUserFind`. Exact `strip_visname` match when unique, then a unique prefix, then a substring, ordered by id, at most 10. Wildcards are literal.
+
+        **Rate limit:** Default read limit.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UserFindRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/UserFindResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /user/info:
+    post:
+      operationId: userInfo
+      tags: [Users]
+      summary: Name, country and record total of a player
+      description: |
+        `RS_DataUserInfo`.
+
+        **Rate limit:** Default read limit.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UserActionRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/UserInfoResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /user/stats:
+    post:
+      operationId: userStats
+      tags: [Users]
+      summary: Per ruleset statistics of a player
+      description: |
+        `RS_DataUserStats`. Heavy (a rank count per record of the player); the website may cache the answer for up to 30 seconds.
+
+        **Rate limit:** Heavy read limit.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UserActionRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/UserStatsResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /user/maplist:
+    post:
+      operationId: userMapList
+      tags: [Users]
+      summary: Record lists of a player
+      description: |
+        `RS_DataUserMapList`. One entry per map (the best visible row). Sort orders: recent `ts DESC`, best/worst `dfrank/(dfcnt+2)`, bestrank/worstrank `dfrank`, mostplayed/leastplayed history rows, mostimproved/leastimproved ms gained.
+
+        **Rate limit:** Heavy read limit.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UserMapListRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/UserMapListResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /user/beaten:
+    post:
+      operationId: userBeaten
+      tags: [Users]
+      summary: Faster or tied records of other players
+      description: |
+        `RS_DataUserBeaten` (recentbeaten and tiedranks).
+
+        **Rate limit:** Heavy read limit.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UserBeatenRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/UserBeatenResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /user/history:
+    post:
+      operationId: userHistory
+      tags: [Users]
+      summary: History of a player on a map
+      description: |
+        `RS_DataUserHistory`. Fastest first. The first row of the page carries the rank the time has now.
+
+        **Rate limit:** Default read limit.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UserHistoryRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/UserHistoryResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /user/aliases:
+    post:
+      operationId: userAliases
+      tags: [Users]
+      summary: Nicknames a player used
+      description: |
+        `RS_DataUserAliases`.
+
+        **Rate limit:** Default read limit.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UserAliasesRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/UserAliasesResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /admin/bits:
+    post:
+      operationId: adminBits
+      tags: [Admin]
+      summary: Access bits of a user on the calling server
+      description: |
+        `RS_DataAdminBits`. 0 when there is no row.
+
+        **Rate limit:** Default read limit.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UserActionRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AdminBitsResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /admin/log:
+    post:
+      operationId: adminLog
+      tags: [Admin]
+      summary: Write one admin log line
+      description: |
+        `RS_DataAdminLog`. Appends an entry to the admin log with the calling server and the server clock. Not idempotent, the game does not retry it.
+
+        **Rate limit:** 60 per minute per server.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AdminLogRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Ok'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /time:
+    post:
+      operationId: timeOf
+      tags: [Ranks]
+      summary: Best visible time of a player with rank
+      description: |
+        `RS_DataTimeOf`.
+
+        **Rate limit:** Default read limit.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TimeOfRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RankPos'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /rank/stats:
+    post:
+      operationId: rankStats
+      tags: [Ranks]
+      summary: Size and record of a ruleset
+      description: |
+        `RS_DataRankStats`.
+
+        **Rate limit:** Default read limit.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RulesetRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RankStatsResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /rank/of-time:
+    post:
+      operationId: rankOfTime
+      tags: [Ranks]
+      summary: Rank a time has or would have
+      description: |
+        `RS_DataRankOfTime`. 1 + visible rows with a strictly lower time.
+
+        **Rate limit:** Default read limit.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RankOfTimeRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RankOfTimeResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /rank/at:
+    post:
+      operationId: rankAt
+      tags: [Ranks]
+      summary: The record at a rank
+      description: |
+        `RS_DataRankAt` (`!rank <number>`). A rank behind the last record is the last record; a rank no row has shows the tie group with the highest rank not above it. `count` and `record` are filled even when `found` is false.
+
+        **Rate limit:** Default read limit.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RankAtRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RankPos'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /rank/ties:
+    post:
+      operationId: rankTies
+      tags: [Ranks]
+      summary: Players that share a time
+      description: |
+        `RS_DataRankTies`.
+
+        **Rate limit:** Default read limit.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RankTiesRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RankTiesResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /top:
+    post:
+      operationId: top
+      tags: [Ranks]
+      summary: One page of a ruleset by time
+      description: |
+        `RS_DataTopList`.
+
+        **Rate limit:** Default read limit.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TopRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TopResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /top/combined:
+    post:
+      operationId: topCombined
+      tags: [Ranks]
+      summary: vq3+cpm combined top
+      description: |
+        `RS_DataTopCombined`.
+
+        **Rate limit:** Heavy read limit.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TopCombinedRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TopCombinedResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /country-cup:
+    post:
+      operationId: countryCup
+      tags: [Ranks]
+      summary: Country cup of a ruleset
+      description: |
+        `RS_DataCountryCup`. Heavy (one pass over the ruleset, capped at 20000 rows); the website may cache the answer for up to 60 seconds.
+
+        **Rate limit:** Heavy read limit.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RulesetRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CountryCupResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /records-feed:
+    post:
+      operationId: recordsFeed
+      tags: [Ranks]
+      summary: Newest records (`!rankings`)
+      description: |
+        `RS_DataRecordsFeed`. Rank and ruleset size are filled in for every row.
+
+        **Rate limit:** Default read limit.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RecordsFeedRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RecordsFeedResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /popular:
+    post:
+      operationId: popular
+      tags: [Ranks]
+      summary: Popularity statistics over the record history
+      description: |
+        `RS_DataPopular`.
+
+        **Rate limit:** Heavy read limit.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PopularRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PopularResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /compare:
+    post:
+      operationId: compare
+      tags: [Ranks]
+      summary: Maps two players both have a time on
+      description: |
+        `RS_DataCompare`.
+
+        **Rate limit:** Heavy read limit.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CompareRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CompareResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /maps/recent:
+    post:
+      operationId: recentMaps
+      tags: [Maps]
+      summary: Newest maps
+      description: |
+        `RS_DataRecentMaps`.
+
+        **Rate limit:** Default read limit.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RecentMapsRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RecentMapsResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /map/find:
+    post:
+      operationId: mapFind
+      tags: [Maps]
+      summary: Search maps with records
+      description: |
+        `RS_DataMapFind`. Maps with a visible record whose name contains the term and that have (or have not) the feature bits, most records first.
+
+        **Rate limit:** Default read limit.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/MapFindRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MapFindResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /map/info:
+    post:
+      operationId: mapInfo
+      tags: [Maps]
+      summary: Description of a map
+      description: |
+        `RS_DataMapInfo`.
+
+        **Rate limit:** Default read limit.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/MapRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MapInfoResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /map/rates:
+    post:
+      operationId: mapRates
+      tags: [Maps]
+      summary: Rating block of a map
+      description: |
+        `RS_DataMapRates`.
+
+        **Rate limit:** Default read limit.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/MapRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MapRatesResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /map/rate:
+    post:
+      operationId: mapRate
+      tags: [Maps]
+      summary: Vote for a map
+      description: |
+        `RS_DataMapRate`. One vote of 1 to 5 per address, map and day. A retry after a lost answer reports `already`, which is harmless.
+
+        **Rate limit:** 60 per minute per server.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/MapRateRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MapRateResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /map/random:
+    post:
+      operationId: mapRandom
+      tags: [Maps]
+      summary: Random maps with a record
+      description: |
+        `RS_DataMapRandom`. A map without a visible record of the filter is never returned.
+
+        **Rate limit:** Default read limit.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/MapRandomRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MapRandomResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /servers:
+    get:
+      operationId: serverList
+      tags: [Servers]
+      summary: Servers that report a status
+      description: |
+        `RS_DataServerList`. Most players first.
+
+        **Rate limit:** Default read limit.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ServerListResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /server/status:
+    post:
+      operationId: serverStatus
+      tags: [Servers]
+      summary: Status and players of one server
+      description: |
+        `RS_DataServerStatus`. Any server id, not only the caller.
+
+        **Rate limit:** Default read limit.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ServerStatusRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ServerStatusResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /who:
+    post:
+      operationId: who
+      tags: [Servers]
+      summary: Players identified on a server
+      description: |
+        `RS_DataWho`.
+
+        **Rate limit:** Default read limit.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/WhoRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WhoResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /records/submit:
+    post:
+      operationId: recordSubmit
+      tags: [Records]
+      summary: Submit one record (idempotent)
+      description: |
+        Merges the record in one transaction: the player's record of the ruleset is
+        created or improved, a history row is appended, rank and ruleset size are read, and the
+        announcement line is built. The server and the timestamp are not in the body: the server comes
+        from the token, the time from the website clock minus `age_seconds`.
+
+        The id makes a retry safe. The first call stores the answer under the id in the same
+        transaction. The same id with the same record returns the stored answer with `replayed: true`
+        (also for `skipped`). The same id with a different record, or from another server, is
+        `409 id_conflict`.
+
+        Game side status mapping for this call: 200 is delivered, 429, 5xx, 401 after a re-register,
+        timeouts and connection errors are `RS_ERR_UNAVAILABLE` (the queue retries), every other
+        4xx is final. `RS_DataSubmitRecord`.
+
+        **Rate limit:** 60 per minute per server, burst 30. The game delivers strictly one record at a time.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RecordSubmitRequest'}
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RecordSubmitResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /ping:
+    get:
+      operationId: ping
+      tags: [Meta]
+      summary: Version and health
+      description: |
+        `RS_DataPing` (`rs_dbtest`). Needs a valid token, so it also tests the auth. Runs `SELECT 1` on the data layer.
+
+        **Rate limit:** Default read limit.
+      parameters:
+        - $ref: '#/components/parameters/IngameApiVersion'
+      responses:
+        '200':
+          description: Success.
+          headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PingResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/Internal'}
+        '501': {$ref: '#/components/responses/Unconfigured'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque session token (q3i1_ + 43 base64url characters)
+      description: |
+        The session token returned by `POST /register-server`. Opaque, 256 bit, stored hashed on the
+        website. Valid for 120 seconds after the last successful `register-server` call (sliding
+        window). Only `register-server` renews it; other calls never extend it. A token is never
+        extended past 24 hours after it was issued: the next `register-server` call mints a new one.
+    serverSignature:
+      type: apiKey
+      in: header
+      name: X-Signature
+      description: |
+        Ed25519 signature of the canonical request string (see the description of
+        `POST /register-server`), lower case hex, 128 characters. Used together with the headers
+        `X-Server-Key-Id` and `X-Timestamp`. Only `register-server` uses this scheme.
+
+  parameters:
+    IngameApiVersion:
+      name: X-Ingame-Api
+      in: header
+      required: true
+      description: |
+        API version the client speaks. Must be `1`. Any other value (or none) is answered with
+        `400 bad_request`. Every response carries the same header.
+      schema: {type: integer, const: 1}
+
+  headers:
+    IngameApi:
+      description: The API version of the response, always `1`.
+      schema: {type: integer, const: 1}
+    RetryAfter:
+      description: Seconds the client must wait before it calls again.
+      schema: {type: integer, minimum: 1, maximum: 3600}
+    Date:
+      description: |
+        Server time (RFC 9110 HTTP-date). The game uses it to correct its clock after a
+        `timestamp_skew` answer.
+      schema: {type: string, maxLength: 40}
+
+  responses:
+    BadRequest:
+      description: |
+        The request is malformed or violates a limit: bad JSON, unknown field, value out of range,
+        missing or unsupported `X-Ingame-Api`. Game: `RS_ERR_BAD_REQUEST`, final (never retried).
+      headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}
+    Unauthorized:
+      description: |
+        The bearer token is missing, unknown or expired (`token_unknown`, `token_expired`), or the
+        register signature is wrong (`bad_signature`, `timestamp_skew`, `replayed`). Game on a
+        bearer call: register again, then retry the call once; a second 401 is `RS_ERR_UNAVAILABLE`.
+        Game on `register-server`: `RS_ERR_UNAVAILABLE` with backoff (a `timestamp_skew` is retried
+        once at once with a clock corrected by the `Date` header).
+      headers:
+        X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}
+        Date: {$ref: '#/components/headers/Date'}
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}
+    Forbidden:
+      description: |
+        The server is known but must not use the API now: `not_approved`, `rejected`, `disabled` or
+        `reapproval_pending`. Game: `RS_ERR_DENIED`, final for the job. The game stops calling the
+        API except `register-server` at a slow backoff (5 minutes) and logs the code once.
+      headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}
+    PayloadTooLarge:
+      description: The body is larger than the endpoint allows (`payload_too_large`). Game `RS_ERR_BAD_REQUEST`.
+      headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}
+    RateLimited:
+      description: |
+        Too many requests (`rate_limited`). `Retry-After` says when. Game: `RS_ERR_RATE_LIMITED`,
+        except for `records/submit` where it is mapped to `RS_ERR_UNAVAILABLE` so the record queue
+        retries instead of dropping the record.
+      headers:
+        X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}
+        Retry-After: {$ref: '#/components/headers/RetryAfter'}
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}
+    Internal:
+      description: |
+        Unexpected failure on the website (`internal`). Game: `RS_ERR_INTERNAL`, final, except for
+        `records/submit` where 5xx is retried (the ingest is atomic and idempotent): backoff 5 s,
+        doubling to a 5 minute cap, with jitter, at most 10 attempts for 429 and 5xx (connection
+        errors and timeouts retry without a limit).
+      headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}
+    Unconfigured:
+      description: |
+        The data side lacks the feature (`unconfigured`): a required feature is not set up, or the
+        device login is switched off. Game: `RS_ERR_UNCONFIGURED`.
+      headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}
+    Unavailable:
+      description: |
+        Transient failure (`unavailable`: a backend service is down, query timeout) or the approval queue is
+        full (`queue_full`, only `register-server`). `Retry-After` is set. Game:
+        `RS_ERR_UNAVAILABLE`, which trips the existing breaker and is the only code the record
+        queue retries. Connection errors, TLS errors and client timeouts map to the same code.
+      headers:
+        X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}
+        Retry-After: {$ref: '#/components/headers/RetryAfter'}
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}
+    Conflict:
+      description: |
+        The idempotency id of `records/submit` was used before with a different record, or by
+        another server (`id_conflict`). Game: `RS_ERR_BAD_REQUEST`, final.
+      headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}
+    NotFound:
+      description: Unknown endpoint (`not_found`). Lookups of players, maps and servers answer 200 with `found` false instead.
+      headers: {X-Ingame-Api: {$ref: '#/components/headers/IngameApi'}}
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}
+
+  schemas:
+    # ---- scalars shared by many messages ----
+    Physic:
+      type: integer
+      enum: [0, 1]
+      description: 0 = vq3, 1 = cpm.
+    RulesetMode:
+      type: integer
+      minimum: -1
+      maximum: 7
+      description: |
+        Game mode of a ruleset. -1 and 0 both mean "run" and are one ruleset (the website's ranking
+        code), 1..7 are the CTF modes and stay separate.
+    MapName:
+      type: string
+      minLength: 1
+      maxLength: 127
+      description: Map name as the game passes it (`RS_DATA_MAP_LEN` 128 including the terminator).
+    MapNameOrEmpty:
+      type: string
+      maxLength: 127
+      description: A map name that may be empty where the answer has none (an unknown map, a server without a map).
+    MapLike:
+      type: string
+      maxLength: 79
+      description: Map name fragment, wildcards are literal. Empty means every map.
+    VisName:
+      type: string
+      maxLength: 255
+      description: |
+        Player name with Quake 3 colour codes (`RS_VISNAME_LEN` 256 including the terminator).
+        UTF-8 on the wire; the game converts to Latin1 and replaces what it cannot show.
+    Country:
+      type: string
+      maxLength: 7
+      description: Country code (at most 3 characters, the game buffer is 8).
+    UserId:
+      type: integer
+      minimum: 1
+      maximum: 2147483647
+    UserIdOrZero:
+      type: integer
+      minimum: 0
+      maximum: 2147483647
+      description: A site user id, 0 = not logged in.
+    StartAt:
+      type: integer
+      minimum: 0
+      maximum: 3000
+      default: 0
+      description: Row offset of the page (`RS_CMDLIB_MAX_PAGE`).
+    Limit16:
+      type: integer
+      minimum: 1
+      maximum: 16
+      description: Rows of a page, at most `RS_DATA_PAGE_MAX`.
+    Limit10:
+      type: integer
+      minimum: 1
+      maximum: 10
+      description: Rows of a ranked page, at most `RS_DATA_RANK_ROWS`.
+    UnixTime:
+      type: integer
+      minimum: 0
+      maximum: 2147483647
+    Millis:
+      type: integer
+      minimum: 0
+      maximum: 2147483647
+    SlotNumber:
+      type: integer
+      minimum: 0
+      maximum: 63
+    IdempotencyId:
+      type: string
+      pattern: '^[0-9a-f]{32}$'
+      description: 128 bit id as 32 lower case hex characters (`RS_DATA_RECORD_ID_LEN` 33 including the terminator).
+    Ok:
+      type: object
+      required: [ok]
+      properties:
+        ok: {type: boolean, const: true}
+
+    # ---- errors ----
+    ErrorCode:
+      type: string
+      description: |
+        The game's `rs_errcode_t` names in lower case plus the codes of the registration and token
+        layer. The HTTP status of every code is fixed by the responses of each operation.
+      enum:
+        - bad_request
+        - payload_too_large
+        - unsupported_media_type
+        - not_found
+        - method_not_allowed
+        - denied
+        - rate_limited
+        - unavailable
+        - unconfigured
+        - internal
+        - token_unknown
+        - token_expired
+        - bad_signature
+        - timestamp_skew
+        - replayed
+        - not_approved
+        - rejected
+        - disabled
+        - reapproval_pending
+        - queue_full
+        - id_conflict
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, text]
+          properties:
+            code: {$ref: '#/components/schemas/ErrorCode'}
+            text:
+              type: string
+              maxLength: 255
+              description: For the server log, never shown to a player (`rs_err_t.text` is 256 bytes). Never contains secrets.
+
+    # ---- register-server ----
+    ServerPlayerPush:
+      type: object
+      additionalProperties: false
+      required: [slot, name, uid, mstime]
+      properties:
+        slot: {$ref: '#/components/schemas/SlotNumber'}
+        name: {$ref: '#/components/schemas/VisName'}
+        uid:
+          $ref: '#/components/schemas/UserIdOrZero'
+        ip:
+          type: string
+          maxLength: 45
+          description: |
+            Optional bare host of the player. Only used to look up the country of the player; never stored, never logged.
+        ping: {type: integer, minimum: 0, maximum: 999, default: 0}
+        mstime:
+          $ref: '#/components/schemas/Millis'
+          description: Current or best run time in ms, 0 = none.
+        spectating:
+          type: string
+          maxLength: 255
+          default: ''
+          description: Name of the player this one watches, empty when not spectating.
+        has_speedaward: {type: boolean, default: false}
+    RegisterRequest:
+      type: object
+      additionalProperties: false
+      required: [nonce, public_key, trigger, name, port, map, physic, mode, game_version, odfe_version, players]
+      properties:
+        nonce:
+          type: string
+          pattern: '^[0-9a-f]{32}$'
+          description: Random 128 bit hex, new for every attempt. A nonce is accepted once per key within the replay window.
+        public_key:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{43}$'
+          description: |
+            The Ed25519 public key of the server, 32 bytes as base64url without padding. The
+            website checks that its SHA-256 hex equals `X-Server-Key-Id`. Sent on every call so a
+            lost registration row can be recreated.
+        trigger:
+          type: string
+          enum: [start, map_change, heartbeat]
+          description: Why the call happens. Logged; `start` and `map_change` have a higher rate allowance than `heartbeat`.
+        name:
+          $ref: '#/components/schemas/VisName'
+          description: Server hostname with colour codes (cut to 100 characters).
+        public_ip:
+          type: string
+          maxLength: 45
+          description: Optional claim of the public address. Untrusted; the website records the address it observes.
+        port: {type: integer, minimum: 1, maximum: 65535}
+        map: {$ref: '#/components/schemas/MapName'}
+        physic: {$ref: '#/components/schemas/Physic'}
+        mode:
+          $ref: '#/components/schemas/RulesetMode'
+          description: -1 or 0 for a plain run server, 1..7 for a CTF mode. Reported as -1 for run.
+        max_players: {type: integer, minimum: 0, maximum: 64, default: 0}
+        speedaward_ms: {$ref: '#/components/schemas/Millis'}
+        speedaward_name: {$ref: '#/components/schemas/VisName'}
+        game_version: {type: string, maxLength: 63}
+        odfe_version: {type: string, maxLength: 63}
+        players:
+          type: array
+          maxItems: 64
+          items: {$ref: '#/components/schemas/ServerPlayerPush'}
+    RegisterApproved:
+      type: object
+      required: [status, server_id, server_uuid, fingerprint, token, token_expires_in, heartbeat_min, heartbeat_max, server_time]
+      properties:
+        status: {type: string, const: approved}
+        server_id:
+          type: integer
+          minimum: 1
+          description: 'Server id, assigned by the website. The game uses it for its log and demo path.'
+        server_uuid: {type: string, format: uuid}
+        fingerprint:
+          type: string
+          pattern: '^[0-9a-f]{8}$'
+        token: {type: string, minLength: 48, maxLength: 48, pattern: '^q3i1_[A-Za-z0-9_-]{43}$'}
+        token_expires_in:
+          type: integer
+          minimum: 1
+          maximum: 600
+          description: Seconds the token stays valid without another `register-server` call (120).
+        heartbeat_min: {type: integer, minimum: 1, maximum: 600, description: "Seconds, 30."}
+        heartbeat_max: {type: integer, minimum: 1, maximum: 600, description: "Seconds, 60. The game waits a random time in [min, max] between heartbeats."}
+        server_time: {$ref: '#/components/schemas/UnixTime'}
+    RegisterPending:
+      type: object
+      required: [status, fingerprint, retry_after, server_time]
+      properties:
+        status:
+          type: string
+          enum: [pending, reapproval_pending]
+        fingerprint:
+          type: string
+          pattern: '^[0-9a-f]{8}$'
+          description: First 8 hex characters of the key id. The game prints it so the admin can verify the entry.
+        retry_after: {type: integer, minimum: 1, maximum: 3600, description: "Seconds until the game should call again."}
+        server_time: {$ref: '#/components/schemas/UnixTime'}
+
+    # ---- login ----
+    LoginStartRequest:
+      type: object
+      additionalProperties: false
+      required: [name, ip, client_num]
+      properties:
+        name: {type: string, maxLength: 32, description: 'Player name, colour codes stripped (`RS_LOGIN_PLAYER_NAME_LEN`).'}
+        ip: {type: string, maxLength: 63, description: "Bare host of the player. Shown masked on the confirm page, never logged in full."}
+        client_num: {$ref: '#/components/schemas/SlotNumber'}
+        cleanup:
+          type: boolean
+          default: false
+          description: Accepted for parity with `rs_login_start_req_t`. The website does its own cleanup and ignores it.
+    LoginStartResponse:
+      type: object
+      required: [id, code, expires_in]
+      properties:
+        id: {type: integer, minimum: 1, maximum: 2147483647}
+        code:
+          type: string
+          pattern: '^[2-9A-HJKMNP-Z]{8}$'
+          description: 'Alphabet `23456789ABCDEFGHJKMNPQRSTUVWXYZ`, shown as XXXX-XXXX.'
+        expires_in: {type: integer, minimum: 1, maximum: 3600, description: "Seconds (600)."}
+    LoginPollRequest:
+      type: object
+      additionalProperties: false
+      required: [ids]
+      properties:
+        ids:
+          type: array
+          minItems: 1
+          maxItems: 64
+          items: {type: integer, minimum: 1, maximum: 2147483647}
+    LoginPollRow:
+      type: object
+      required: [id, kind]
+      properties:
+        id: {type: integer, minimum: 1}
+        kind:
+          type: string
+          enum: [applied, denied, expired, failed]
+          description: |
+            Mirrors `rs_login_poll_kind_t` without `pending`. A code that is still pending has no
+            row. `applied` carries `userid` and `visname`. `expired` also covers a code that was used
+            by somebody else, was cleaned up or belongs to another server.
+        userid: {$ref: '#/components/schemas/UserId'}
+        visname: {$ref: '#/components/schemas/VisName'}
+    LoginPollResponse:
+      type: object
+      required: [rows]
+      properties:
+        rows:
+          type: array
+          maxItems: 64
+          items: {$ref: '#/components/schemas/LoginPollRow'}
+    LoginCancelRequest:
+      type: object
+      additionalProperties: false
+      required: [id]
+      properties:
+        id: {type: integer, minimum: 1, maximum: 2147483647}
+
+    # ---- users ----
+    UserActionRequest:
+      type: object
+      additionalProperties: false
+      required: [user_id]
+      properties:
+        user_id: {$ref: '#/components/schemas/UserId'}
+    UserFindRequest:
+      type: object
+      additionalProperties: false
+      required: [query]
+      properties:
+        query: {type: string, minLength: 1, maxLength: 79}
+        by_id: {type: boolean, default: false, description: "Compare the user id (the query is a number)."}
+    UserMatch:
+      type: object
+      required: [id, visname, strip_visname]
+      properties:
+        id: {$ref: '#/components/schemas/UserId'}
+        visname: {$ref: '#/components/schemas/VisName'}
+        strip_visname: {$ref: '#/components/schemas/VisName'}
+    UserFindResponse:
+      type: object
+      required: [matches]
+      properties:
+        matches:
+          type: array
+          maxItems: 10
+          description: |
+            Exact `strip_visname` match when unique, else a unique prefix, else substring matches,
+            ordered by id, at most `RS_DATA_USER_MATCHES`. Empty = no match, one entry =
+            unambiguous. Wildcards in the query are literal.
+          items: {$ref: '#/components/schemas/UserMatch'}
+    UserInfoResponse:
+      type: object
+      required: [found, visname, country, total]
+      properties:
+        found: {type: boolean}
+        visname: {$ref: '#/components/schemas/VisName'}
+        country: {$ref: '#/components/schemas/Country'}
+        total: {type: integer, minimum: 0, description: "Visible records of the player in every ruleset."}
+    UserStat:
+      type: object
+      required: [physic, mode, count, records, top3, top5, averank]
+      properties:
+        physic: {$ref: '#/components/schemas/Physic'}
+        mode: {$ref: '#/components/schemas/RulesetMode'}
+        count: {type: integer, minimum: 0}
+        records: {type: integer, minimum: 0, description: "Rank 1 rows of the class."}
+        top3: {type: integer, minimum: 0}
+        top5: {type: integer, minimum: 0}
+        averank: {type: number, minimum: 0}
+    UserStatsResponse:
+      type: object
+      required: [stats]
+      properties:
+        stats:
+          type: array
+          maxItems: 24
+          description: One entry per stored (physic, mode) class, at most `RS_DATA_USER_STATS_MAX`.
+          items: {$ref: '#/components/schemas/UserStat'}
+    UserMapListRequest:
+      type: object
+      additionalProperties: false
+      required: [user_id, physic, mode, kind, limit]
+      properties:
+        user_id: {$ref: '#/components/schemas/UserId'}
+        physic: {$ref: '#/components/schemas/Physic'}
+        mode: {$ref: '#/components/schemas/RulesetMode'}
+        kind:
+          type: string
+          enum: [recent, best, worst, bestrank, worstrank, mostplayed, leastplayed, mostimproved, leastimproved]
+        startat: {$ref: '#/components/schemas/StartAt'}
+        limit: {$ref: '#/components/schemas/Limit16'}
+    UserMapRow:
+      type: object
+      required: [map, mstime, ts, dfrank, dfcnt, extra]
+      properties:
+        map: {$ref: '#/components/schemas/MapName'}
+        mstime: {$ref: '#/components/schemas/Millis'}
+        ts: {$ref: '#/components/schemas/UnixTime'}
+        dfrank: {type: integer, minimum: 1}
+        dfcnt: {type: integer, minimum: 0}
+        extra:
+          type: integer
+          description: mostplayed/leastplayed history rows, mostimproved/leastimproved ms gained, else 0.
+    UserMapListResponse:
+      type: object
+      required: [rows]
+      properties:
+        rows:
+          type: array
+          maxItems: 16
+          items: {$ref: '#/components/schemas/UserMapRow'}
+    UserBeatenRequest:
+      type: object
+      additionalProperties: false
+      required: [user_id, physic, mode, limit]
+      properties:
+        user_id: {$ref: '#/components/schemas/UserId'}
+        physic: {$ref: '#/components/schemas/Physic'}
+        mode: {$ref: '#/components/schemas/RulesetMode'}
+        tied:
+          type: boolean
+          default: false
+          description: false = faster records of other players on the player's maps (recentbeaten), true = records with exactly his time (tiedranks).
+        startat: {$ref: '#/components/schemas/StartAt'}
+        limit: {$ref: '#/components/schemas/Limit16'}
+    UserBeatenRow:
+      type: object
+      required: [map, mstime, ts, visname, strip_visname, dfrank, dfcnt]
+      properties:
+        map: {$ref: '#/components/schemas/MapName'}
+        mstime: {$ref: '#/components/schemas/Millis'}
+        ts: {$ref: '#/components/schemas/UnixTime'}
+        visname: {$ref: '#/components/schemas/VisName'}
+        strip_visname: {$ref: '#/components/schemas/VisName'}
+        dfrank: {type: integer, minimum: 1}
+        dfcnt: {type: integer, minimum: 0}
+    UserBeatenResponse:
+      type: object
+      required: [rows]
+      properties:
+        rows:
+          type: array
+          maxItems: 16
+          items: {$ref: '#/components/schemas/UserBeatenRow'}
+    UserHistoryRequest:
+      type: object
+      additionalProperties: false
+      required: [user_id, map, physic, mode, limit]
+      properties:
+        user_id: {$ref: '#/components/schemas/UserId'}
+        map: {$ref: '#/components/schemas/MapName'}
+        physic: {$ref: '#/components/schemas/Physic'}
+        mode: {$ref: '#/components/schemas/RulesetMode'}
+        startat: {$ref: '#/components/schemas/StartAt'}
+        limit: {$ref: '#/components/schemas/Limit16'}
+    UserHistoryRow:
+      type: object
+      required: [mstime, ts, dfrank, dfcnt, dfranknow]
+      properties:
+        mstime: {$ref: '#/components/schemas/Millis'}
+        ts: {$ref: '#/components/schemas/UnixTime'}
+        dfrank: {type: integer, minimum: 1, description: "Rank when the time was set."}
+        dfcnt: {type: integer, minimum: 1, description: "Records of the ruleset when it was set."}
+        dfranknow: {type: integer, minimum: 1, description: "Rank of the time now."}
+    UserHistoryResponse:
+      type: object
+      required: [count_now, rows]
+      properties:
+        count_now: {type: integer, minimum: 0, description: "Visible records of the ruleset on the map now."}
+        rows:
+          type: array
+          maxItems: 16
+          description: Fastest first.
+          items: {$ref: '#/components/schemas/UserHistoryRow'}
+    UserAliasesRequest:
+      type: object
+      additionalProperties: false
+      required: [user_id, limit]
+      properties:
+        user_id: {$ref: '#/components/schemas/UserId'}
+        startat: {$ref: '#/components/schemas/StartAt'}
+        limit: {$ref: '#/components/schemas/Limit16'}
+    UserAlias:
+      type: object
+      required: [nickname, count]
+      properties:
+        nickname: {$ref: '#/components/schemas/VisName'}
+        count: {type: integer, minimum: 1}
+    UserAliasesResponse:
+      type: object
+      required: [rows]
+      properties:
+        rows:
+          type: array
+          maxItems: 16
+          description: Most used first.
+          items: {$ref: '#/components/schemas/UserAlias'}
+
+    # ---- admin ----
+    AdminBitsResponse:
+      type: object
+      required: [bits]
+      properties:
+        bits:
+          type: integer
+          minimum: 0
+          maximum: 4294967295
+          description: 'Access bits of the user on the calling server, 0 when the user has no rights there.'
+    AdminLogRequest:
+      type: object
+      additionalProperties: false
+      required: [user_id, access_id, parameter]
+      properties:
+        user_id: {$ref: '#/components/schemas/UserId'}
+        access_id: {type: integer, minimum: 0, maximum: 2147483647}
+        parameter:
+          type: string
+          maxLength: 320
+          description: The admin command parameter (at most 320 bytes).
+
+    # ---- ranks ----
+    RulesetRequest:
+      type: object
+      additionalProperties: false
+      required: [map, physic, mode]
+      properties:
+        map: {$ref: '#/components/schemas/MapName'}
+        physic: {$ref: '#/components/schemas/Physic'}
+        mode: {$ref: '#/components/schemas/RulesetMode'}
+    TimeOfRequest:
+      type: object
+      additionalProperties: false
+      required: [user_id, map, physic, mode]
+      properties:
+        user_id: {$ref: '#/components/schemas/UserId'}
+        map: {$ref: '#/components/schemas/MapName'}
+        physic: {$ref: '#/components/schemas/Physic'}
+        mode: {$ref: '#/components/schemas/RulesetMode'}
+    RankPos:
+      type: object
+      required: [found, mstime, dfrank, count, record, timestamp]
+      properties:
+        found: {type: boolean, description: "The player (or the rank asked for) has a visible time in the ruleset."}
+        mstime: {$ref: '#/components/schemas/Millis'}
+        dfrank: {type: integer, minimum: 0}
+        count: {type: integer, minimum: 0, description: "Visible rows of the ruleset. Filled even when found is false."}
+        record: {$ref: '#/components/schemas/Millis'}
+        timestamp: {$ref: '#/components/schemas/UnixTime'}
+    RankStatsResponse:
+      type: object
+      required: [count, record]
+      properties:
+        count: {type: integer, minimum: 0}
+        record: {$ref: '#/components/schemas/Millis'}
+    RankOfTimeRequest:
+      type: object
+      additionalProperties: false
+      required: [map, physic, mode, mstime]
+      properties:
+        map: {$ref: '#/components/schemas/MapName'}
+        physic: {$ref: '#/components/schemas/Physic'}
+        mode: {$ref: '#/components/schemas/RulesetMode'}
+        mstime: {$ref: '#/components/schemas/Millis'}
+    RankOfTimeResponse:
+      type: object
+      required: [rank]
+      properties:
+        rank: {type: integer, minimum: 1, description: "1 + visible rows of the ruleset with a strictly lower time."}
+    RankAtRequest:
+      type: object
+      additionalProperties: false
+      required: [map, physic, mode, rank]
+      properties:
+        map: {$ref: '#/components/schemas/MapName'}
+        physic: {$ref: '#/components/schemas/Physic'}
+        mode: {$ref: '#/components/schemas/RulesetMode'}
+        rank: {type: integer, minimum: 1, maximum: 2147483647}
+    RankTiesRequest:
+      type: object
+      additionalProperties: false
+      required: [map, physic, mode, mstime]
+      properties:
+        map: {$ref: '#/components/schemas/MapName'}
+        physic: {$ref: '#/components/schemas/Physic'}
+        mode: {$ref: '#/components/schemas/RulesetMode'}
+        mstime: {$ref: '#/components/schemas/Millis'}
+    RankTiesResponse:
+      type: object
+      required: [visnames]
+      properties:
+        visnames:
+          type: array
+          maxItems: 64
+          description: Players that share the time, oldest record first, cut at `RS_DATA_TIE_MAX`.
+          items: {$ref: '#/components/schemas/VisName'}
+    TopRequest:
+      type: object
+      additionalProperties: false
+      required: [map, physic, mode, limit]
+      properties:
+        map: {$ref: '#/components/schemas/MapName'}
+        physic: {$ref: '#/components/schemas/Physic'}
+        mode: {$ref: '#/components/schemas/RulesetMode'}
+        loggedin:
+          type: boolean
+          default: false
+          description: Only players that are on the calling server now. Ranks stay the global ones.
+        startat: {$ref: '#/components/schemas/StartAt'}
+        limit: {$ref: '#/components/schemas/Limit10'}
+    RankRow:
+      type: object
+      required: [mstime, dfrank, userid, timestamp, defrag_version, visname, strip_visname, country]
+      properties:
+        mstime: {$ref: '#/components/schemas/Millis'}
+        dfrank: {type: integer, minimum: 1}
+        userid: {$ref: '#/components/schemas/UserIdOrZero'}
+        timestamp: {$ref: '#/components/schemas/UnixTime'}
+        defrag_version: {type: integer, minimum: 0, description: "atoi of the stored defrag version."}
+        visname: {$ref: '#/components/schemas/VisName'}
+        strip_visname: {$ref: '#/components/schemas/VisName'}
+        country: {$ref: '#/components/schemas/Country'}
+    TopResponse:
+      type: object
+      required: [rows]
+      properties:
+        rows:
+          type: array
+          maxItems: 10
+          items: {$ref: '#/components/schemas/RankRow'}
+    TopCombinedRequest:
+      type: object
+      additionalProperties: false
+      required: [map, mode]
+      properties:
+        map: {$ref: '#/components/schemas/MapName'}
+        mode: {$ref: '#/components/schemas/RulesetMode'}
+        startat: {$ref: '#/components/schemas/StartAt'}
+    TopCombinedRow:
+      type: object
+      required: [visname, strip_visname, country, total, timestamp, dfrank]
+      properties:
+        visname: {$ref: '#/components/schemas/VisName'}
+        strip_visname: {$ref: '#/components/schemas/VisName'}
+        country: {$ref: '#/components/schemas/Country'}
+        total: {$ref: '#/components/schemas/Millis'}
+        timestamp: {$ref: '#/components/schemas/UnixTime'}
+        dfrank: {type: integer, minimum: 1}
+    TopCombinedResponse:
+      type: object
+      required: [record, rows]
+      properties:
+        record: {$ref: '#/components/schemas/Millis'}
+        rows:
+          type: array
+          maxItems: 10
+          description: Per player the best vq3 time plus the best cpm time. Only players with a time in both physics are listed.
+          items: {$ref: '#/components/schemas/TopCombinedRow'}
+    CountryCupEntry:
+      type: object
+      required: [code, ranks]
+      properties:
+        code: {type: string, minLength: 1, maxLength: 7, description: "Upper case."}
+        ranks:
+          type: array
+          minItems: 3
+          maxItems: 3
+          items: {type: integer, minimum: 1}
+    CountryCupResponse:
+      type: object
+      required: [entries]
+      properties:
+        entries:
+          type: array
+          maxItems: 256
+          description: Every country with at least three records, no particular order (`RS_DATA_COUNTRY_MAX`).
+          items: {$ref: '#/components/schemas/CountryCupEntry'}
+    RecordsFeedRequest:
+      type: object
+      additionalProperties: false
+      required: [limit]
+      properties:
+        map_like: {$ref: '#/components/schemas/MapLike'}
+        ruleset: {type: boolean, default: false, description: "false lists every physic and mode."}
+        physic: {$ref: '#/components/schemas/Physic'}
+        mode: {$ref: '#/components/schemas/RulesetMode'}
+        startat: {$ref: '#/components/schemas/StartAt'}
+        limit: {$ref: '#/components/schemas/Limit10'}
+    FeedRow:
+      type: object
+      required: [timestamp, mstime, physic, mode, dfrank, count, map, visname, strip_visname]
+      properties:
+        timestamp: {$ref: '#/components/schemas/UnixTime'}
+        mstime: {$ref: '#/components/schemas/Millis'}
+        physic: {$ref: '#/components/schemas/Physic'}
+        mode: {$ref: '#/components/schemas/RulesetMode'}
+        dfrank: {type: integer, minimum: 1}
+        count: {type: integer, minimum: 1, description: "Visible rows of the ruleset."}
+        map: {$ref: '#/components/schemas/MapName'}
+        visname: {$ref: '#/components/schemas/VisName'}
+        strip_visname: {$ref: '#/components/schemas/VisName'}
+    RecordsFeedResponse:
+      type: object
+      required: [rows]
+      properties:
+        rows:
+          type: array
+          maxItems: 10
+          description: Newest first.
+          items: {$ref: '#/components/schemas/FeedRow'}
+    PopularRequest:
+      type: object
+      additionalProperties: false
+      required: [kind, limit]
+      properties:
+        kind: {type: string, enum: [map, player, country, mode]}
+        days: {type: integer, minimum: 0, maximum: 3650, default: 0, description: "0 = all time."}
+        ctf: {type: boolean, default: false, description: "Game modes only (mode above 0)."}
+        ruleset: {type: boolean, default: false, description: "Restrict to (physic, mode). The mode kind only uses the physic."}
+        physic: {$ref: '#/components/schemas/Physic'}
+        mode: {$ref: '#/components/schemas/RulesetMode'}
+        startat: {$ref: '#/components/schemas/StartAt'}
+        limit: {$ref: '#/components/schemas/Limit16'}
+    PopularRow:
+      type: object
+      required: [name, detail, count, physic, mode]
+      properties:
+        name: {$ref: '#/components/schemas/VisName'}
+        detail: {$ref: '#/components/schemas/VisName'}
+        count: {type: integer, minimum: 1}
+        physic: {type: integer, minimum: 0, maximum: 1, description: "Mode kind only, else 0."}
+        mode: {type: integer, minimum: -1, maximum: 7, description: "Mode kind only, else 0."}
+    PopularResponse:
+      type: object
+      required: [rows]
+      properties:
+        rows:
+          type: array
+          maxItems: 16
+          items: {$ref: '#/components/schemas/PopularRow'}
+    CompareRequest:
+      type: object
+      additionalProperties: false
+      required: [user_id1, user_id2, physic, mode, limit]
+      properties:
+        user_id1: {$ref: '#/components/schemas/UserId'}
+        user_id2: {$ref: '#/components/schemas/UserId'}
+        map_like: {$ref: '#/components/schemas/MapLike'}
+        physic: {$ref: '#/components/schemas/Physic'}
+        mode: {$ref: '#/components/schemas/RulesetMode'}
+        order:
+          type: string
+          enum: [newest, best, worst]
+          default: newest
+          description: newest = the pair with the newest record first, best = smallest difference of player 1 to player 2 first, worst = largest first.
+        startat: {$ref: '#/components/schemas/StartAt'}
+        limit: {$ref: '#/components/schemas/Limit16'}
+    CompareRow:
+      type: object
+      required: [map, mstime1, mstime2]
+      properties:
+        map: {$ref: '#/components/schemas/MapName'}
+        mstime1: {$ref: '#/components/schemas/Millis'}
+        mstime2: {$ref: '#/components/schemas/Millis'}
+    CompareResponse:
+      type: object
+      required: [rows]
+      properties:
+        rows:
+          type: array
+          maxItems: 16
+          items: {$ref: '#/components/schemas/CompareRow'}
+
+    # ---- maps ----
+    MapFeature:
+      type: object
+      additionalProperties: false
+      required: [kind, bit]
+      properties:
+        kind: {type: string, enum: [weapons, items, funcs]}
+        bit: {type: integer, minimum: 1, maximum: 2147483647, description: "The bit value (mask) tested against the access bits."}
+        exclude: {type: boolean, default: false, description: '"-feature": the map must not have the bit.'}
+    MapFindRequest:
+      type: object
+      additionalProperties: false
+      required: [term]
+      properties:
+        term: {type: string, maxLength: 79, description: "Part of the map name, wildcards are literal (`RS_DATA_TERM_LEN` 80)."}
+        features:
+          type: array
+          maxItems: 10
+          default: []
+          items: {$ref: '#/components/schemas/MapFeature'}
+        random: {type: boolean, default: false, description: "Randomised order instead of most records first."}
+        startat: {$ref: '#/components/schemas/StartAt'}
+    MapFindRow:
+      type: object
+      required: [map, records]
+      properties:
+        map: {$ref: '#/components/schemas/MapName'}
+        records: {type: integer, minimum: 1, description: "Visible records of the map (or of the filter for random draws)."}
+    MapFindResponse:
+      type: object
+      required: [total, rows]
+      properties:
+        total: {type: integer, minimum: 0, description: "Distinct maps that match, 0 = none."}
+        rows:
+          type: array
+          maxItems: 12
+          description: At most `RS_DATA_FIND_ROWS`.
+          items: {$ref: '#/components/schemas/MapFindRow'}
+    MapRequest:
+      type: object
+      additionalProperties: false
+      required: [map]
+      properties:
+        map: {$ref: '#/components/schemas/MapName'}
+    MapInfoResponse:
+      type: object
+      required: [found, name, longname, author, weapons, items, funcs, created]
+      properties:
+        found: {type: boolean}
+        name: {$ref: '#/components/schemas/MapNameOrEmpty'}
+        longname: {type: string, maxLength: 255}
+        author: {type: string, maxLength: 255}
+        weapons: {type: integer, minimum: 0, maximum: 2147483647}
+        items: {type: integer, minimum: 0, maximum: 2147483647}
+        funcs: {type: integer, minimum: 0, maximum: 2147483647}
+        created: {type: string, maxLength: 31, description: "When the pk3 was added, empty = unknown."}
+    MapRatesResponse:
+      type: object
+      required: [found, ratecount, rateavg, skillcount, skillavg]
+      properties:
+        found: {type: boolean}
+        ratecount: {type: string, maxLength: 15, description: "Display text, formatted by the API server."}
+        rateavg: {type: string, maxLength: 15}
+        skillcount: {type: string, maxLength: 15}
+        skillavg: {type: string, maxLength: 15}
+    MapRateRequest:
+      type: object
+      additionalProperties: false
+      required: [map, skill, value, addr]
+      properties:
+        map: {$ref: '#/components/schemas/MapName'}
+        skill: {type: boolean, description: "true rates the skill of the map instead of the map."}
+        value: {type: integer, minimum: 1, maximum: 5}
+        addr:
+          type: string
+          maxLength: 63
+          description: Bare address of the voting player (`RS_DATA_ADDRESS_LEN`). One vote per address, map and day. Masked in logs.
+    MapRateResponse:
+      type: object
+      required: [outcome]
+      properties:
+        outcome:
+          type: string
+          enum: [nomap, already, voted]
+          description: nomap = not in the catalogue, already = this address voted in the last 24 hours, voted = stored.
+        rates:
+          $ref: '#/components/schemas/MapRatesResponse'
+          description: The rating block after the vote, present for `already` and `voted`.
+    MapRandomRequest:
+      type: object
+      additionalProperties: false
+      required: [physic, mode, limit]
+      properties:
+        physic: {type: integer, minimum: -1, maximum: 1, description: "-1 = every physics."}
+        mode: {type: integer, minimum: -1, maximum: 7, description: "-1 = every mode of the physics."}
+        ctf: {type: boolean, default: false, description: "Every mode but run."}
+        limit: {type: integer, minimum: 1, maximum: 10}
+    MapRandomResponse:
+      type: object
+      required: [rows]
+      properties:
+        rows:
+          type: array
+          maxItems: 10
+          items: {$ref: '#/components/schemas/MapFindRow'}
+    RecentMapsRequest:
+      type: object
+      additionalProperties: false
+      required: [limit]
+      properties:
+        startat: {$ref: '#/components/schemas/StartAt'}
+        limit: {$ref: '#/components/schemas/Limit16'}
+    RecentMapRow:
+      type: object
+      required: [name, longname, author]
+      properties:
+        name: {$ref: '#/components/schemas/MapName'}
+        longname: {type: string, maxLength: 255}
+        author: {type: string, maxLength: 255}
+    RecentMapsResponse:
+      type: object
+      required: [rows]
+      properties:
+        rows:
+          type: array
+          maxItems: 16
+          description: Newest first.
+          items: {$ref: '#/components/schemas/RecentMapRow'}
+
+    # ---- servers ----
+    ServerRow:
+      type: object
+      required: [server_id, name, map, address, players]
+      properties:
+        server_id: {type: integer, minimum: 1}
+        name: {$ref: '#/components/schemas/VisName'}
+        map: {$ref: '#/components/schemas/MapNameOrEmpty'}
+        address: {type: string, maxLength: 63, description: '"ip" or "ip:port" (the port is left out for 27960).'}
+        players: {type: integer, minimum: 0}
+    ServerListResponse:
+      type: object
+      required: [servers]
+      properties:
+        servers:
+          type: array
+          maxItems: 128
+          description: Servers that report a status, most players first (`RS_DATA_SERVERS_MAX`).
+          items: {$ref: '#/components/schemas/ServerRow'}
+    ServerStatusRequest:
+      type: object
+      additionalProperties: false
+      required: [server_id]
+      properties:
+        server_id: {type: integer, minimum: 1, maximum: 2147483647}
+    ServerStatusPlayer:
+      type: object
+      required: [name, logged_in, spectator, mstime]
+      properties:
+        name: {$ref: '#/components/schemas/VisName'}
+        logged_in: {type: boolean}
+        spectator: {type: boolean}
+        mstime: {$ref: '#/components/schemas/Millis'}
+    ServerStatusResponse:
+      type: object
+      required: [found, name, map, address, cur_players, speedaward, speedaward_name, players]
+      properties:
+        found: {type: boolean, description: "The server has a status row."}
+        name: {$ref: '#/components/schemas/VisName'}
+        map: {$ref: '#/components/schemas/MapNameOrEmpty'}
+        address: {type: string, maxLength: 63}
+        cur_players: {type: integer, minimum: 0}
+        speedaward: {type: integer, minimum: 0, description: "ups, 0 = none."}
+        speedaward_name: {$ref: '#/components/schemas/VisName'}
+        players:
+          type: array
+          maxItems: 64
+          description: Fastest timer first (`RS_DATA_SERVER_PLAYERS_MAX`).
+          items: {$ref: '#/components/schemas/ServerStatusPlayer'}
+    WhoRequest:
+      type: object
+      additionalProperties: false
+      required: [limit]
+      properties:
+        all: {type: boolean, default: false, description: "true = players on every server, false = the calling server."}
+        startat: {$ref: '#/components/schemas/StartAt'}
+        limit: {$ref: '#/components/schemas/Limit16'}
+    WhoRow:
+      type: object
+      required: [server_id, userid, visname, name_colors, strip_visname]
+      properties:
+        server_id: {type: integer, minimum: 1}
+        userid: {$ref: '#/components/schemas/UserId'}
+        visname: {$ref: '#/components/schemas/VisName'}
+        name_colors: {$ref: '#/components/schemas/VisName'}
+        strip_visname: {$ref: '#/components/schemas/VisName'}
+    WhoResponse:
+      type: object
+      required: [rows]
+      properties:
+        rows:
+          type: array
+          maxItems: 16
+          description: Players that are identified on a server (`RS_DATA_WHO_ROWS`).
+          items: {$ref: '#/components/schemas/WhoRow'}
+
+    # ---- records ----
+    RecordSubmitRequest:
+      type: object
+      additionalProperties: false
+      required: [id, user_id, mstime, mode, physic, defrag_version, name, map, userinfo]
+      properties:
+        id: {$ref: '#/components/schemas/IdempotencyId'}
+        client_num:
+          $ref: '#/components/schemas/SlotNumber'
+          description: Slot of the player. For the website log only, not stored.
+        user_id: {$ref: '#/components/schemas/UserId'}
+        mstime:
+          type: integer
+          minimum: -2147483648
+          maximum: 2147483647
+          description: Values of 0 or below are answered as `skipped` with reason `invalid_time`, like the old ingest.
+        mode: {$ref: '#/components/schemas/RulesetMode'}
+        physic: {$ref: '#/components/schemas/Physic'}
+        defrag_version: {type: integer, minimum: 0, maximum: 2147483647}
+        name:
+          type: string
+          maxLength: 59
+          description: The coloured name as printed by the game (`RS_DATA_RECORD_NAME_LEN` 60 including the terminator).
+        map:
+          type: string
+          maxLength: 59
+          description: Blank after stripping is answered as `skipped` with reason `empty_map`.
+        userinfo:
+          type: string
+          maxLength: 1023
+          description: The userinfo string of the client (`MAX_INFO_STRING` 1024). Stored, never logged, never echoed.
+        age_seconds:
+          type: integer
+          minimum: 0
+          maximum: 604800
+          description: |
+            Optional. Seconds the record waited in the game's retry queue. The stored timestamp is
+            the website clock minus this value. Without it the timestamp is the time of the call.
+    RecordSubmitResponse:
+      type: object
+      required: [result, announcements, replayed]
+      properties:
+        result:
+          type: string
+          enum: [created, improved, skipped]
+          description: |
+            created = the player had no visible record (a hidden row is replaced), improved = faster
+            than his visible record (updated in place), skipped = nothing written.
+        reason:
+          type: string
+          enum: [not_faster, empty_map, invalid_time]
+          description: Why the run was skipped. Present only when `result` is `skipped`.
+        rank:
+          type: [integer, 'null']
+          minimum: 1
+          description: Rank of the new time after the write, null when skipped.
+        count:
+          type: [integer, 'null']
+          minimum: 1
+          description: Visible rows of the ruleset after the write, null when skipped.
+        announcements:
+          type: array
+          maxItems: 4
+          description: |
+            The lines the game prints to everybody, exactly one for created and improved (first
+            record, broke the server record, equalled it, rank faster, rank slower), none when
+            skipped. Quote characters are replaced by apostrophes and control characters dropped
+            (the old `rs_say` rule).
+          items: {type: string, maxLength: 900}
+        replayed:
+          type: boolean
+          description: true when the id was stored before and this is the stored answer of the first call.
+
+    # ---- meta ----
+    PingResponse:
+      type: object
+      required: [api, backend, time]
+      properties:
+        api: {type: integer, const: 1}
+        backend: {type: string, maxLength: 127, description: "Free text for `rs_dbtest`, e.g. \"q3df.org ingame api 1\"."}
+        time: {$ref: '#/components/schemas/UnixTime'}

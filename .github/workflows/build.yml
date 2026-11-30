@@ -27,14 +27,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: [x86, x86_64]
+        # 32-bit MSYS2 (MINGW32) is discontinued, 32-bit builds come from the
+        # windows-msys32 job
+        arch: [x86_64]
         cc: [gcc]
         btype: [Release, Debug]
         include:
-          - arch: x86
-            msystem: MINGW32
-            prefix: mingw-w64-i686
-
           - arch: x86_64
             msystem: MINGW64
             prefix: mingw-w64-x86_64
@@ -341,7 +339,7 @@ jobs:
 
   macos-x86:
     name: ${{ matrix.btype }} macOS ${{ matrix.arch }}
-    runs-on: macos-14
+    runs-on: macos-15
     strategy:
       fail-fast: false
       matrix:
